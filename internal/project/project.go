@@ -15,9 +15,8 @@ const (
 
 	replaiDirName   = ".replai"
 	runDirName      = "run"
-	cacheDirName    = "cache"
 	sessionsDirName = "sessions"
-	runnerBinName   = "runner"
+	runDirPrefix    = "eval-"
 
 	gitignoreName    = ".gitignore"
 	gitignoreContent = "*\n"
@@ -88,7 +87,7 @@ func modulePath(goModPath string) (string, error) {
 // EnsureLayout creates the .replai working directories and the self-ignoring
 // .gitignore. It never touches files outside .replai.
 func (p *Project) EnsureLayout() error {
-	for _, dir := range []string{p.RunDir(), p.CacheDir(), p.SessionsDir()} {
+	for _, dir := range []string{p.RunDir(), p.SessionsDir()} {
 		if err := os.MkdirAll(dir, dirPerm); err != nil {
 			return err
 		}
@@ -102,6 +101,10 @@ func (p *Project) EnsureLayout() error {
 
 func (p *Project) ReplaiDir() string   { return filepath.Join(p.Root, replaiDirName) }
 func (p *Project) RunDir() string      { return filepath.Join(p.ReplaiDir(), runDirName) }
-func (p *Project) CacheDir() string    { return filepath.Join(p.ReplaiDir(), cacheDirName) }
 func (p *Project) SessionsDir() string { return filepath.Join(p.ReplaiDir(), sessionsDirName) }
-func (p *Project) RunnerBin() string   { return filepath.Join(p.CacheDir(), runnerBinName) }
+
+// NewRunDir creates a private directory for one evaluation. The caller removes
+// it after the build, execution, or type check finishes.
+func (p *Project) NewRunDir() (string, error) {
+	return os.MkdirTemp(p.RunDir(), runDirPrefix)
+}

@@ -106,12 +106,7 @@ var sessionLogCmd = &cobra.Command{
 			failUsage(err.Error(), "")
 			return
 		}
-		store := sessionStore(p)
-		if _, err := store.Load(args[0]); err != nil {
-			failUsage(err.Error(), "")
-			return
-		}
-		records, err := store.ReadLog(args[0])
+		records, err := sessionStore(p).ReadLog(args[0])
 		if err != nil {
 			failUsage(err.Error(), "")
 			return

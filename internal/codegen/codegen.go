@@ -26,7 +26,6 @@ const (
 	mainPackageClause   = "package main"
 
 	filePerm = 0o644
-	dirPerm  = 0o755
 )
 
 // Line-map origin markers; non-negative values are session entry indices.
@@ -64,32 +63,32 @@ type CompileError struct {
 
 func (e *CompileError) Error() string { return e.Msg }
 
-// Generate assembles the runner package for the given session state and
-// current snippet into <project>/.replai/run.
-func Generate(p *project.Project, st *session.State, sn *parse.Snippet) (*Result, error) {
+// Generate assembles the runner package in the current evaluation's directory.
+func Generate(p *project.Project, st *session.State, sn *parse.Snippet, runDir string) (*Result, error) {
 	explicit := mergeImports(st, sn)
+	mainPath := filepath.Join(runDir, mainFileName)
 
-	draft, draftMap := assemble(p, st, sn, explicit)
-	processed, err := processInDir(p.Root, filepath.Join(p.RunDir(), mainFileName), []byte(draft))
+	draft, draftMap := assemble(mainPath, st, sn, explicit)
+	processed, err := processInDir(p.Root, mainPath, []byte(draft))
 	if err != nil {
-		return &Result{MainPath: filepath.Join(p.RunDir(), mainFileName), LineMap: draftMap}, &CompileError{Msg: err.Error()}
+		return &Result{MainPath: mainPath, LineMap: draftMap}, &CompileError{Msg: err.Error()}
 	}
 
 	final, autoImports := reconcileImports(explicit, processed)
 	src, lineMap := draft, draftMap
 	if !sameImports(explicit, final) {
-		src, lineMap = assemble(p, st, sn, final)
+		src, lineMap = assemble(mainPath, st, sn, final)
 	}
 
 	res := &Result{
-		Dir:          p.RunDir(),
-		MainPath:     filepath.Join(p.RunDir(), mainFileName),
+		Dir:          runDir,
+		MainPath:     mainPath,
 		LineMap:      lineMap,
 		AutoImports:  autoImports,
 		Imports:      importMap(final),
 		FinalImports: final,
 	}
-	if err := writeRunner(p, src, res); err != nil {
+	if err := writeRunner(src, res); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -231,7 +230,7 @@ func (w *lineWriter) writeBlock(src string, suffix string) (start, end int) {
 }
 
 // assemble renders the generated main.go and its line map.
-func assemble(p *project.Project, st *session.State, sn *parse.Snippet, imps []*parse.Import) (string, []*LineRange) {
+func assemble(mainPath string, st *session.State, sn *parse.Snippet, imps []*parse.Import) (string, []*LineRange) {
 	w := newLineWriter()
 	var lineMap []*LineRange
 	mark := func(start, end, entry, srcStart int) {
@@ -332,7 +331,6 @@ func assemble(p *project.Project, st *session.State, sn *parse.Snippet, imps []*
 	w.writeLine("}")
 	w.writeLine("")
 
-	mainPath := filepath.Join(p.RunDir(), mainFileName)
 	w.writeLine("const replaiGenFile = " + strconv.Quote(mainPath))
 	w.writeLine("")
 	w.writeLine("func main() { replaiRun(replaiBody, replaiGenLineMap, replaiGenFile) }")
@@ -358,15 +356,9 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-// writeRunner clears the run directory and writes main.go plus the rewritten
-// evalrt runtime files.
-func writeRunner(p *project.Project, mainSrc string, res *Result) error {
-	if err := os.RemoveAll(res.Dir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(res.Dir, dirPerm); err != nil {
-		return err
-	}
+// writeRunner writes main.go and the runtime files, overwriting the sources
+// from a previous build attempt within the same evaluation.
+func writeRunner(mainSrc string, res *Result) error {
 	if err := os.WriteFile(res.MainPath, []byte(mainSrc), filePerm); err != nil {
 		return err
 	}

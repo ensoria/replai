@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,7 +27,10 @@ const (
 	ExitTimeout = 124
 )
 
-const buildTimeout = 5 * time.Minute
+const (
+	buildTimeout  = 5 * time.Minute
+	runnerBinName = "runner"
+)
 
 // voidValueMarker is the compiler wording for calling a void function in
 // value position; it triggers the transparent statement retry.
@@ -101,7 +105,14 @@ func (e *Engine) Eval(st *session.State, input string) *Outcome {
 	if sn.Kind == parse.KindMeta {
 		return e.runMeta(st, sn.Meta)
 	}
-	env, exit := e.evalSnippet(st, sn, false)
+	runDir, err := e.Project.NewRunDir()
+	if err != nil {
+		env := envelope.NewError(envelope.KindInternal, err.Error())
+		return &Outcome{Output: env.Marshal(e.Opts.MaxOutput), ExitCode: ExitUsage}
+	}
+	defer os.RemoveAll(runDir)
+
+	env, exit := e.evalSnippet(st, sn, runDir, false)
 	if exit == ExitOK && st != nil {
 		persist(st, sn, env)
 		// Resolved auto-imports become session imports so replays and later
@@ -126,14 +137,14 @@ func (e *Engine) parseFailure(err error) *Outcome {
 	return &Outcome{Output: env.Marshal(e.Opts.MaxOutput), ExitCode: ExitEval}
 }
 
-func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, retried bool) (*envelope.Envelope, int) {
-	res, err := codegen.Generate(e.Project, st, sn)
+func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, runDir string, retried bool) (*envelope.Envelope, int) {
+	res, err := codegen.Generate(e.Project, st, sn, runDir)
 	if ce, ok := err.(*codegen.CompileError); ok && missingModule(ce.Msg) {
 		// A sibling monorepo module may provide the import: generate
 		// .replai/go.work once and regenerate with workspace resolution.
 		if created, werr := e.Project.EnsureSiblingWork(); werr == nil && created {
 			applyWorkEnv(e.Project)
-			res, err = codegen.Generate(e.Project, st, sn)
+			res, err = codegen.Generate(e.Project, st, sn, runDir)
 		}
 	}
 	if err != nil {
@@ -154,13 +165,14 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, retried bool)
 
 	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 	defer cancel()
-	buildErr := runner.Build(ctx, e.Project.Root, res.FilePaths, e.Project.RunnerBin(), e.Project.WorkEnv())
+	bin := filepath.Join(runDir, runnerBinName)
+	buildErr := runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv())
 	if be, ok := buildErr.(*runner.BuildError); ok && missingModule(be.Stderr) {
 		// A sibling monorepo module may provide the package: generate
 		// .replai/go.work once and retry. Later builds pick it up via WorkEnv.
 		if created, werr := e.Project.EnsureSiblingWork(); werr == nil && created {
 			applyWorkEnv(e.Project)
-			buildErr = runner.Build(ctx, e.Project.Root, res.FilePaths, e.Project.RunnerBin(), e.Project.WorkEnv())
+			buildErr = runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv())
 		}
 	}
 	if err := buildErr; err != nil {
@@ -178,7 +190,7 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, retried bool)
 			}
 			if stmtSn, perr := parse.AsStmts(fullSource(sn), vars); perr == nil {
 				stmtSn.Imports = sn.Imports
-				env, exit := e.evalSnippet(st, stmtSn, true)
+				env, exit := e.evalSnippet(st, stmtSn, runDir, true)
 				if exit == ExitOK {
 					*sn = *stmtSn
 				}
@@ -188,7 +200,7 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, retried bool)
 		return e.buildFailure(st, sn, res, be.Stderr), ExitEval
 	}
 
-	run, err := runner.Run(e.Project.Root, e.Project.RunnerBin(), e.runEnv(), e.Opts.Timeout)
+	run, err := runner.Run(e.Project.Root, bin, e.runEnv(), e.Opts.Timeout)
 	if err != nil {
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}

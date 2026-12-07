@@ -59,7 +59,6 @@ var _ = Describe("EnsureLayout", func() {
 		Expect(p.EnsureLayout()).To(Succeed())
 
 		Expect(p.RunDir()).To(BeADirectory())
-		Expect(p.CacheDir()).To(BeADirectory())
 		Expect(p.SessionsDir()).To(BeADirectory())
 		data, err := os.ReadFile(filepath.Join(p.ReplaiDir(), ".gitignore"))
 		Expect(err).NotTo(HaveOccurred())

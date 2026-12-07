@@ -3,6 +3,7 @@ package meta
 import (
 	"go/ast"
 	"go/types"
+	"os"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -42,7 +43,13 @@ func runType(p *project.Project, st *session.State, arg string) ([]byte, int) {
 			"statements and declarations have no type; evaluate them instead", exitUsage)
 	}
 
-	res, err := codegen.Generate(p, st, sn)
+	runDir, err := p.NewRunDir()
+	if err != nil {
+		return errOutput(envelope.KindInternal, err.Error(), "", exitUsage)
+	}
+	defer os.RemoveAll(runDir)
+
+	res, err := codegen.Generate(p, st, sn, runDir)
 	if err != nil {
 		return errOutput(envelope.KindCompile, err.Error(), "", exitError)
 	}
