@@ -19,27 +19,27 @@ var loadMode = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoF
 	packages.NeedTypes | packages.NeedTypesInfo | packages.NeedSyntax | packages.NeedImports
 
 func load(p *project.Project, pattern string) (*packages.Package, []byte, int) {
-	cfg := &packages.Config{Mode: loadMode, Dir: p.Root, Fset: token.NewFileSet()}
+	cfg := &packages.Config{Mode: loadMode, Dir: p.Root, Env: p.GoEnv(), Fset: token.NewFileSet()}
 	pkgs, err := packages.Load(cfg, pattern)
 	if err != nil {
 		data, exit := errOutput(envelope.KindInternal, fmt.Sprintf("failed to load %q: %v", pattern, err), "", exitError)
 		return nil, data, exit
 	}
-	if len(pkgs) == 0 || pkgs[0].Types == nil {
-		data, exit := errOutput(envelope.KindInternal, fmt.Sprintf("package %q not found from %s", pattern, p.Root),
-			"use a full import path (e.g. github.com/ensoria/rest) or a relative one (./pkg/foo)", exitError)
-		return nil, data, exit
-	}
-	pkg := pkgs[0]
-	for _, e := range pkg.Errors {
-		// Dependency packages may carry ignorable errors; only fail on hard
-		// load failures of the requested package itself.
-		if e.Kind == packages.ListError {
-			data, exit := errOutput(envelope.KindInternal, e.Msg, "", exitError)
-			return nil, data, exit
+	if len(pkgs) > 0 {
+		pkg := pkgs[0]
+		for _, e := range pkg.Errors {
+			if e.Kind == packages.ListError {
+				data, exit := errOutput(envelope.KindInternal, e.Msg, "", exitError)
+				return nil, data, exit
+			}
+		}
+		if pkg.Types != nil {
+			return pkg, nil, exitOK
 		}
 	}
-	return pkg, nil, exitOK
+	data, exit := errOutput(envelope.KindInternal, fmt.Sprintf("package %q not found from %s", pattern, p.Root),
+		"use a full import path (e.g. github.com/ensoria/rest) or a relative one (./pkg/foo)", exitError)
+	return nil, data, exit
 }
 
 // fullQualifier renders type names with complete package paths.

@@ -36,8 +36,9 @@ type cliTestResponse struct {
 	Truncated       bool            `json:"truncated"`
 	TruncatedFields []string        `json:"truncated_fields"`
 	Error           *struct {
-		Kind    string `json:"kind"`
-		Message string `json:"message"`
+		Kind       string `json:"kind"`
+		Message    string `json:"message"`
+		Suggestion string `json:"suggestion"`
 	} `json:"error"`
 	Vars []struct {
 		Name string `json:"name"`
@@ -70,14 +71,34 @@ func waitCLI(ctx SpecContext, done <-chan *cliTestResult, exit int) *cliTestResp
 	return response
 }
 
+func buildCLITestBinary(ctx SpecContext) string {
+	GinkgoHelper()
+	binary := filepath.Join(GinkgoT().TempDir(), "replai")
+	build := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-o", binary, "..")
+	out, err := build.CombinedOutput()
+	Expect(err).NotTo(HaveOccurred(), string(out))
+	return binary
+}
+
+func startCLITestCommand(command *exec.Cmd) <-chan *cliTestResult {
+	GinkgoHelper()
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	Expect(command.Start()).To(Succeed())
+	done := make(chan *cliTestResult, 1)
+	go func() {
+		err := command.Wait()
+		done <- &cliTestResult{Stdout: stdout.Bytes(), Stderr: stderr.String(), Err: err}
+	}()
+	return done
+}
+
 var _ = Describe("Session CLI", Ordered, ContinueOnFailure, func() {
 	var binary, root string
 
 	BeforeAll(func(ctx SpecContext) {
-		binary = filepath.Join(GinkgoT().TempDir(), "replai")
-		build := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-o", binary, "..")
-		out, err := build.CombinedOutput()
-		Expect(err).NotTo(HaveOccurred(), string(out))
+		binary = buildCLITestBinary(ctx)
 	}, NodeTimeout(sessionTestTimeout))
 
 	BeforeEach(func() {
@@ -92,16 +113,7 @@ var _ = Describe("Session CLI", Ordered, ContinueOnFailure, func() {
 		command := exec.CommandContext(ctx, binary, args...)
 		command.Dir = root
 		command.Env = append(command.Environ(), "GOWORK=off")
-		var stdout, stderr bytes.Buffer
-		command.Stdout = &stdout
-		command.Stderr = &stderr
-		Expect(command.Start()).To(Succeed())
-		done := make(chan *cliTestResult, 1)
-		go func() {
-			err := command.Wait()
-			done <- &cliTestResult{Stdout: stdout.Bytes(), Stderr: stderr.String(), Err: err}
-		}()
-		return done
+		return startCLITestCommand(command)
 	}
 
 	startSession := func(ctx SpecContext) string {

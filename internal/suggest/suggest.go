@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/packages"
+
+	"github.com/ensoria/replai/internal/project"
 )
 
 const (
@@ -25,9 +27,9 @@ var (
 // ForBuildError produces a "next step" suggestion for a compiler diagnostic.
 // imports maps package names/aliases used in the generated file to import
 // paths; locals are session variable and declaration names.
-func ForBuildError(projectRoot, msg string, imports map[string]string, locals []string) string {
+func ForBuildError(p *project.Project, msg string, imports map[string]string, locals []string) string {
 	if m := missingModuleRe.FindStringSubmatch(msg + " "); m != nil {
-		return fmt.Sprintf("the module providing %q is not in go.mod; run: go get %s (in %s)", m[1], m[1], projectRoot)
+		return fmt.Sprintf("the module providing %q is not in go.mod; run: go get %s (in %s)", m[1], m[1], p.Root)
 	}
 	if m := undefinedSelRe.FindStringSubmatch(msg); m != nil {
 		pkgName, sym := m[1], m[2]
@@ -35,7 +37,7 @@ func ForBuildError(projectRoot, msg string, imports map[string]string, locals []
 		if !ok {
 			return fmt.Sprintf("package %q is not imported; add: import %q-style path for it", pkgName, pkgName)
 		}
-		exports := loadExports(projectRoot, path)
+		exports := loadExports(p, path)
 		if similar := Similar(sym, exports); len(similar) > 0 {
 			return fmt.Sprintf("did you mean %s.%s? (similar symbols: %s); use `:funcs %s` to list the package API",
 				pkgName, similar[0], strings.Join(similar, ", "), path)
@@ -138,10 +140,11 @@ func min3(a, b, c int) int {
 
 // loadExports returns the exported names of a package, or nil when it cannot
 // be loaded quickly.
-func loadExports(projectRoot, path string) []string {
+func loadExports(p *project.Project, path string) []string {
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedTypes,
-		Dir:  projectRoot,
+		Dir:  p.Root,
+		Env:  p.GoEnv(),
 		Fset: token.NewFileSet(),
 	}
 	pkgs, err := packages.Load(cfg, path)

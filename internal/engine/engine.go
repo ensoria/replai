@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -36,12 +37,9 @@ const (
 // value position; it triggers the transparent statement retry.
 const voidValueMarker = "used as value"
 
-// Compiler wordings for an import not satisfied by go.mod; they trigger the
-// sibling-workspace retry.
-const (
-	missingModuleMarker    = "no required module provides package"
-	cannotFindModuleMarker = "cannot find module providing package"
-)
+// Missing imports are retried only when the diagnostic names an explicit
+// import provided by a sibling module.
+var missingImportPattern = regexp.MustCompile(`(?:no required module provides package|cannot find module providing package) ([^\s;:]+)|package ([^\s;:]+) is not in std`)
 
 // Options carries evaluation limits, mirrored from CLI flags.
 type Options struct {
@@ -65,24 +63,47 @@ type Engine struct {
 	Opts    *Options
 }
 
-// New returns an engine for the project. A previously generated sibling
-// workspace is exported to the process environment so import resolution
-// (goimports, go/packages) sees the same module graph as the build.
+// New returns an engine for the project.
 func New(p *project.Project, opts *Options) *Engine {
-	applyWorkEnv(p)
 	return &Engine{Project: p, Opts: opts}
 }
 
-func missingModule(msg string) bool {
-	return strings.Contains(msg, missingModuleMarker) || strings.Contains(msg, cannotFindModuleMarker)
+type evaluationAttempt struct {
+	dir              string
+	workspaceRetried bool
+	voidRetried      bool
 }
 
-func applyWorkEnv(p *project.Project) {
-	for _, kv := range p.WorkEnv() {
-		if i := strings.IndexByte(kv, '='); i > 0 {
-			_ = os.Setenv(kv[:i], kv[i+1:])
+func (e *Engine) trySiblingWorkspace(st *session.State, sn *parse.Snippet, attempt *evaluationAttempt, diagnostic string) (bool, error) {
+	if attempt.workspaceRetried {
+		return false, nil
+	}
+	for _, match := range missingImportPattern.FindAllStringSubmatch(diagnostic, -1) {
+		path := match[1]
+		if path == "" {
+			path = match[2]
+		}
+		if !hasImport(sn.Imports, path) && (st == nil || !hasImport(st.Imports, path)) {
+			continue
+		}
+		created, err := e.Project.EnsureSiblingWork(path)
+		if created {
+			attempt.workspaceRetried = true
+		}
+		if created || err != nil {
+			return created, err
 		}
 	}
+	return false, nil
+}
+
+func hasImport(imports []*parse.Import, path string) bool {
+	for _, imported := range imports {
+		if imported.Path == path {
+			return true
+		}
+	}
+	return false
 }
 
 // Outcome is the printable result of one evaluation.
@@ -112,7 +133,7 @@ func (e *Engine) Eval(st *session.State, input string) *Outcome {
 	}
 	defer os.RemoveAll(runDir)
 
-	env, exit := e.evalSnippet(st, sn, runDir, false)
+	env, exit := e.evalSnippet(st, sn, &evaluationAttempt{dir: runDir})
 	if exit == ExitOK && st != nil {
 		persist(st, sn, env)
 		// Resolved auto-imports become session imports so replays and later
@@ -137,20 +158,19 @@ func (e *Engine) parseFailure(err error) *Outcome {
 	return &Outcome{Output: env.Marshal(e.Opts.MaxOutput), ExitCode: ExitEval}
 }
 
-func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, runDir string, retried bool) (*envelope.Envelope, int) {
-	res, err := codegen.Generate(e.Project, st, sn, runDir)
-	if ce, ok := err.(*codegen.CompileError); ok && missingModule(ce.Msg) {
-		// A sibling monorepo module may provide the import: generate
-		// .replai/go.work once and regenerate with workspace resolution.
-		if created, werr := e.Project.EnsureSiblingWork(); werr == nil && created {
-			applyWorkEnv(e.Project)
-			res, err = codegen.Generate(e.Project, st, sn, runDir)
+func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, attempt *evaluationAttempt) (*envelope.Envelope, int) {
+	res, err := codegen.Generate(e.Project, st, sn, attempt.dir)
+	if ce, ok := err.(*codegen.CompileError); ok && res != nil {
+		created, workErr := e.trySiblingWorkspace(st, sn, attempt, ce.Msg)
+		if workErr != nil {
+			return envelope.NewError(envelope.KindInternal, workErr.Error()), ExitUsage
 		}
+		if created {
+			return e.evalSnippet(st, sn, attempt)
+		}
+		return e.buildFailure(st, sn, res, ce.Msg), ExitEval
 	}
 	if err != nil {
-		if ce, ok := err.(*codegen.CompileError); ok && res != nil {
-			return e.buildFailure(st, sn, res, ce.Msg), ExitEval
-		}
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}
 
@@ -165,32 +185,31 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, runDir string
 
 	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 	defer cancel()
-	bin := filepath.Join(runDir, runnerBinName)
-	buildErr := runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv())
-	if be, ok := buildErr.(*runner.BuildError); ok && missingModule(be.Stderr) {
-		// A sibling monorepo module may provide the package: generate
-		// .replai/go.work once and retry. Later builds pick it up via WorkEnv.
-		if created, werr := e.Project.EnsureSiblingWork(); werr == nil && created {
-			applyWorkEnv(e.Project)
-			buildErr = runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv())
-		}
-	}
-	if err := buildErr; err != nil {
+	bin := filepath.Join(attempt.dir, runnerBinName)
+	if err := runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv()); err != nil {
 		be, ok := err.(*runner.BuildError)
 		if !ok {
 			return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 		}
+		created, workErr := e.trySiblingWorkspace(st, sn, attempt, be.Stderr)
+		if workErr != nil {
+			return envelope.NewError(envelope.KindInternal, workErr.Error()), ExitUsage
+		}
+		if created {
+			return e.evalSnippet(st, sn, attempt)
+		}
 		// Transparent retry: a void call cannot be captured as a value, so
 		// re-evaluate the snippet as statements.
 		captured := sn.Kind == parse.KindExpr || sn.TailExpr != ""
-		if !retried && captured && strings.Contains(be.Stderr, voidValueMarker) {
+		if !attempt.voidRetried && captured && strings.Contains(be.Stderr, voidValueMarker) {
 			vars := map[string]bool{}
 			if st != nil {
 				vars = st.VarNames()
 			}
 			if stmtSn, perr := parse.AsStmts(fullSource(sn), vars); perr == nil {
 				stmtSn.Imports = sn.Imports
-				env, exit := e.evalSnippet(st, stmtSn, runDir, true)
+				attempt.voidRetried = true
+				env, exit := e.evalSnippet(st, stmtSn, attempt)
 				if exit == ExitOK {
 					*sn = *stmtSn
 				}
@@ -200,7 +219,7 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, runDir string
 		return e.buildFailure(st, sn, res, be.Stderr), ExitEval
 	}
 
-	run, err := runner.Run(e.Project.Root, bin, e.runEnv(), e.Opts.Timeout)
+	run, err := runner.Run(e.Project.Root, bin, append(e.Project.WorkEnv(), e.runEnv()...), e.Opts.Timeout)
 	if err != nil {
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}
@@ -247,7 +266,7 @@ func (e *Engine) buildFailure(st *session.State, sn *parse.Snippet, res *codegen
 		env.Error.Suggestion = "a prior session entry no longer compiles; fix it by redefining, or use :reset to clear the session"
 	}
 	if env.Error.Suggestion == "" {
-		env.Error.Suggestion = suggest.ForBuildError(e.Project.Root, primary.Msg, res.Imports, e.localNames(st, sn))
+		env.Error.Suggestion = suggest.ForBuildError(e.Project, primary.Msg, res.Imports, e.localNames(st, sn))
 	}
 	return env
 }

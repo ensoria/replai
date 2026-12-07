@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/imports"
 
@@ -69,7 +70,7 @@ func Generate(p *project.Project, st *session.State, sn *parse.Snippet, runDir s
 	mainPath := filepath.Join(runDir, mainFileName)
 
 	draft, draftMap := assemble(mainPath, st, sn, explicit)
-	processed, err := processInDir(p.Root, mainPath, []byte(draft))
+	processed, err := processInProject(p, mainPath, []byte(draft))
 	if err != nil {
 		return &Result{MainPath: mainPath, LineMap: draftMap}, &CompileError{Msg: err.Error()}
 	}
@@ -94,16 +95,35 @@ func Generate(p *project.Project, st *session.State, sn *parse.Snippet, runDir s
 	return res, nil
 }
 
-// processInDir runs goimports with the working directory set to the project
-// root: the goimports module resolver derives the module context from the
-// process cwd, which differs from the project when replai is used as a
-// library (tests) or invoked from elsewhere.
-func processInDir(dir, filename string, src []byte) ([]byte, error) {
-	old, err := os.Getwd()
-	if err == nil && old != dir {
-		if chErr := os.Chdir(dir); chErr == nil {
-			defer func() { _ = os.Chdir(old) }()
+// The public goimports API uses the process directory and environment.
+var importsMu sync.Mutex
+
+func processInProject(p *project.Project, filename string, src []byte) ([]byte, error) {
+	importsMu.Lock()
+	defer importsMu.Unlock()
+
+	previousDir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chdir(p.Root); err != nil {
+		return nil, err
+	}
+	defer os.Chdir(previousDir)
+
+	for _, assignment := range p.WorkEnv() {
+		key, value, _ := strings.Cut(assignment, "=")
+		previous, existed := os.LookupEnv(key)
+		if err := os.Setenv(key, value); err != nil {
+			return nil, err
 		}
+		defer func() {
+			if existed {
+				_ = os.Setenv(key, previous)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		}()
 	}
 	return imports.Process(filename, src, nil)
 }

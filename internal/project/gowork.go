@@ -1,105 +1,152 @@
 package project
 
 import (
-	"bufio"
-	"fmt"
+	"go/version"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"golang.org/x/mod/modfile"
 )
 
 const (
-	workFileName     = "go.work"
+	workspaceEnv     = "GOWORK"
+	workspaceAuto    = "auto"
 	defaultGoVersion = "1.24"
 )
 
-// GoWorkPath is the generated workspace file enabling imports of sibling
-// monorepo modules at their local sources. The user's files are never touched.
+func (p *Project) selectWorkspace() {
+	p.userWorkspace = os.Getenv(workspaceEnv)
+	if p.userWorkspace == "" || p.userWorkspace == workspaceAuto {
+		p.userWorkspace = findWorkspaceFile(p.Root)
+	}
+	p.workspace = p.userWorkspace
+	path := p.GoWorkPath()
+	if p.workspace == "" && validGeneratedWorkspace(path) {
+		p.workspace = path
+	}
+}
+
+// Older replai versions could write unquoted paths to the generated cache.
+func validGeneratedWorkspace(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	_, err = modfile.ParseWork(path, data, nil)
+	return err == nil
+}
+
+func findWorkspaceFile(dir string) string {
+	for {
+		path := filepath.Join(dir, goWorkFile)
+		if isFile(path) {
+			return path
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// GoWorkPath is the location of replai's generated sibling workspace.
 func (p *Project) GoWorkPath() string {
-	return filepath.Join(p.ReplaiDir(), workFileName)
+	return filepath.Join(p.ReplaiDir(), goWorkFile)
 }
 
-// WorkEnv returns the GOWORK environment override to apply to builds: the
-// generated workspace if present, none when the project has its own go.work.
+// WorkEnv contains the same workspace and physical directory overrides for
+// each tool that resolves imports in this project.
 func (p *Project) WorkEnv() []string {
-	if p.HasGoWork {
-		return nil
-	}
-	if _, err := os.Stat(p.GoWorkPath()); err == nil {
-		return []string{"GOWORK=" + p.GoWorkPath()}
-	}
-	return nil
+	return []string{workspaceEnv + "=" + p.workspace, "PWD=" + p.Root}
 }
 
-// EnsureSiblingWork generates .replai/go.work with `use` directives for the
-// project and every sibling directory containing a go.mod, so monorepo
-// modules not yet required in go.mod become importable. Returns false when
-// there is nothing to gain (project has its own go.work, or no siblings).
-func (p *Project) EnsureSiblingWork() (bool, error) {
-	if p.HasGoWork {
+// GoEnv returns the environment for Go package loading in this project.
+func (p *Project) GoEnv() []string {
+	return append(os.Environ(), p.WorkEnv()...)
+}
+
+// EnsureSiblingWork selects a generated workspace when importPath belongs to
+// a sibling module and the user has delegated workspace selection to replai.
+func (p *Project) EnsureSiblingWork(importPath string) (bool, error) {
+	if p.userWorkspace != "" {
 		return false, nil
 	}
+
 	parent := filepath.Dir(p.Root)
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		return false, err
 	}
-	var uses []string
-	maxVersion := defaultGoVersion
-	for _, e := range entries {
-		if !e.IsDir() {
+
+	work := &modfile.WorkFile{Syntax: &modfile.FileSyntax{}}
+	goVersion := defaultGoVersion
+	foundSibling := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
 			continue
 		}
-		dir := filepath.Join(parent, e.Name())
-		modFile := filepath.Join(dir, goModFile)
-		if _, err := os.Stat(modFile); err != nil {
+		dir := filepath.Join(parent, entry.Name())
+		path := filepath.Join(dir, goModFile)
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
 			continue
 		}
-		if v := goDirective(modFile); compareGoVersions(v, maxVersion) > 0 {
-			maxVersion = v
+		if err != nil {
+			return false, err
 		}
-		// Absolute paths: `use` directives resolve relative to the go.work
-		// file location (.replai/), not the project root.
-		uses = append(uses, "\t"+dir)
+		module := modfile.ModulePath(data)
+		if module == "" {
+			continue
+		}
+		matches := dir != p.Root && (importPath == module || strings.HasPrefix(importPath, module+"/"))
+		file, err := modfile.ParseLax(path, data, nil)
+		if err != nil {
+			if matches || dir == p.Root {
+				return false, err
+			}
+			continue
+		}
+		foundSibling = foundSibling || matches
+		if file.Go != nil && version.Compare("go"+file.Go.Version, "go"+goVersion) > 0 {
+			goVersion = file.Go.Version
+		}
+		work.AddNewUse(dir, "")
 	}
-	if len(uses) <= 1 {
+	if !foundSibling {
 		return false, nil
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "go %s\n\nuse (\n%s\n)\n", maxVersion, strings.Join(uses, "\n"))
-	return true, os.WriteFile(p.GoWorkPath(), []byte(b.String()), 0o644)
+	if err := work.AddGoStmt(goVersion); err != nil {
+		return false, err
+	}
+	work.SortBlocks()
+
+	path := p.GoWorkPath()
+	if err := writeWorkspace(path, modfile.Format(work.Syntax)); err != nil {
+		return false, err
+	}
+	p.workspace = path
+	return true, nil
 }
 
-func goDirective(goModPath string) string {
-	f, err := os.Open(goModPath)
+func writeWorkspace(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".go.work-*")
 	if err != nil {
-		return defaultGoVersion
+		return err
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "go ") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "go "))
-		}
+	defer os.Remove(file.Name())
+	defer file.Close()
+	if _, err := file.Write(data); err != nil {
+		return err
 	}
-	return defaultGoVersion
-}
-
-func compareGoVersions(a, b string) int {
-	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
-	for i := 0; i < len(pa) || i < len(pb); i++ {
-		na, nb := 0, 0
-		if i < len(pa) {
-			na, _ = strconv.Atoi(pa[i])
-		}
-		if i < len(pb) {
-			nb, _ = strconv.Atoi(pb[i])
-		}
-		if na != nb {
-			return na - nb
-		}
+	if err := file.Close(); err != nil {
+		return err
 	}
-	return 0
+	return os.Rename(file.Name(), path)
 }

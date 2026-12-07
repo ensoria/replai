@@ -19,7 +19,9 @@ var _ = Describe("Find", func() {
 	var root string
 
 	BeforeEach(func() {
-		root = GinkgoT().TempDir()
+		var err error
+		root, err = filepath.EvalSymlinks(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "go.mod"), "module example.com/proj\n\ngo 1.24.2\n")
 	})
 
@@ -37,16 +39,37 @@ var _ = Describe("Find", func() {
 		Expect(p.Root).To(Equal(root))
 	})
 
+	It("canonicalizes the module path through a symlink", func() {
+		nested := filepath.Join(root, "pkg")
+		Expect(os.MkdirAll(nested, 0o755)).To(Succeed())
+		link := filepath.Join(GinkgoT().TempDir(), "module")
+		Expect(os.Symlink(root, link)).To(Succeed())
+
+		p, err := project.Find(filepath.Join(link, "pkg"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(p.Root).To(Equal(root))
+	})
+
+	It("finds the nearest go.mod through an intervening workspace file", func() {
+		dir := filepath.Join(root, "pkg")
+		writeFile(filepath.Join(dir, "go.work"), "go 1.26.4\n")
+		p, err := project.Find(dir)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(p.Root).To(Equal(root))
+		Expect(p.ModulePath).To(Equal("example.com/proj"))
+	})
+
 	It("reports a missing project", func() {
 		_, err := project.Find(GinkgoT().TempDir())
 		Expect(err).To(MatchError(ContainSubstring("no go.mod")))
 	})
 
 	It("detects a project-level go.work", func() {
+		GinkgoT().Setenv("GOWORK", "")
 		writeFile(filepath.Join(root, "go.work"), "go 1.24.2\n\nuse .\n")
 		p, err := project.Find(root)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(p.HasGoWork).To(BeTrue())
+		Expect(p.WorkEnv()).To(ContainElement("GOWORK=" + filepath.Join(root, "go.work")))
 	})
 })
 

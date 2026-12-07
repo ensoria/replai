@@ -14,7 +14,10 @@ var _ = Describe("EnsureSiblingWork", func() {
 	var parent, root string
 
 	BeforeEach(func() {
-		parent = GinkgoT().TempDir()
+		GinkgoT().Setenv("GOWORK", "")
+		var err error
+		parent, err = filepath.EvalSymlinks(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
 		root = filepath.Join(parent, "app")
 		writeFile(filepath.Join(root, "go.mod"), "module example.com/app\n\ngo 1.24.2\n")
 	})
@@ -25,7 +28,7 @@ var _ = Describe("EnsureSiblingWork", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(p.EnsureLayout()).To(Succeed())
 
-		created, err := p.EnsureSiblingWork()
+		created, err := p.EnsureSiblingWork("example.com/lib")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(created).To(BeTrue())
 
@@ -42,7 +45,7 @@ var _ = Describe("EnsureSiblingWork", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(p.EnsureLayout()).To(Succeed())
 
-		created, err := p.EnsureSiblingWork()
+		created, err := p.EnsureSiblingWork("example.com/lib")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(created).To(BeFalse())
 	})
@@ -52,23 +55,27 @@ var _ = Describe("EnsureSiblingWork", func() {
 		writeFile(filepath.Join(parent, "lib", "go.mod"), "module example.com/lib\n")
 		p, err := project.Find(root)
 		Expect(err).NotTo(HaveOccurred())
-		created, err := p.EnsureSiblingWork()
+		created, err := p.EnsureSiblingWork("example.com/lib")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(created).To(BeFalse())
 	})
 })
 
 var _ = Describe("WorkEnv", func() {
-	It("returns GOWORK only when the generated workspace exists", func() {
-		parent := GinkgoT().TempDir()
+	It("selects the generated workspace on the next project lookup", func() {
+		GinkgoT().Setenv("GOWORK", "")
+		parent, err := filepath.EvalSymlinks(GinkgoT().TempDir())
+		Expect(err).NotTo(HaveOccurred())
 		root := filepath.Join(parent, "app")
 		writeFile(filepath.Join(root, "go.mod"), "module example.com/app\n")
 		p, err := project.Find(root)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(p.WorkEnv()).To(BeEmpty())
+		Expect(p.WorkEnv()).To(ContainElement("GOWORK="))
 
 		Expect(p.EnsureLayout()).To(Succeed())
-		writeFile(p.GoWorkPath(), "go 1.24.2\n")
-		Expect(p.WorkEnv()).To(Equal([]string{"GOWORK=" + p.GoWorkPath()}))
+		writeFile(p.GoWorkPath(), "go 1.24.2\n\nuse ..\n")
+		selected, err := project.Find(root)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(selected.WorkEnv()).To(ContainElement("GOWORK=" + selected.GoWorkPath()))
 	})
 })

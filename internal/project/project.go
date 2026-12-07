@@ -1,12 +1,12 @@
 package project
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"golang.org/x/mod/modfile"
 )
 
 const (
@@ -24,64 +24,57 @@ const (
 	dirPerm = 0o755
 )
 
-// ErrNotFound is returned when no go.mod/go.work is found upwards from the
-// starting directory.
-var ErrNotFound = errors.New("no go.mod or go.work found in this directory or any parent; run replai inside a Go project")
+// ErrNotFound reports that the current directory is outside a Go module.
+var ErrNotFound = errors.New("no go.mod found in this directory or any parent; run replai inside a Go module")
 
-// Project is the Go module (or workspace) replai operates on.
+// ErrWorkspaceRoot reports that a workspace exists without a containing module.
+var ErrWorkspaceRoot = errors.New("no go.mod found in this directory; run replai inside a workspace member module")
+
+// Project is the Go module replai operates on.
 type Project struct {
-	// Root is the directory containing go.mod (or go.work).
+	// Root is the physical directory containing go.mod.
 	Root string
-	// ModulePath is the module path from go.mod; empty for a bare workspace root.
+	// ModulePath is the module path declared in go.mod.
 	ModulePath string
-	// HasGoWork reports whether the project root has its own go.work.
-	HasGoWork bool
+
+	userWorkspace string
+	workspace     string
 }
 
-// Find walks upwards from start looking for go.mod or go.work.
+// Find resolves symbolic links and walks up to the nearest Go module.
 func Find(start string) (*Project, error) {
-	dir, err := filepath.Abs(start)
+	abs, err := filepath.Abs(start)
 	if err != nil {
 		return nil, err
 	}
-	for {
-		modPath := filepath.Join(dir, goModFile)
-		workPath := filepath.Join(dir, goWorkFile)
-		_, modErr := os.Stat(modPath)
-		_, workErr := os.Stat(workPath)
-		if modErr == nil || workErr == nil {
-			p := &Project{Root: dir, HasGoWork: workErr == nil}
-			if modErr == nil {
-				mp, err := modulePath(modPath)
-				if err != nil {
-					return nil, err
-				}
-				p.ModulePath = mp
+	physical, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+
+	for dir := physical; ; dir = filepath.Dir(dir) {
+		path := filepath.Join(dir, goModFile)
+		data, err := os.ReadFile(path)
+		if err == nil {
+			module := modfile.ModulePath(data)
+			if module == "" {
+				return nil, fmt.Errorf("no module directive in %s", path)
 			}
+			p := &Project{Root: dir, ModulePath: module}
+			p.selectWorkspace()
 			return p, nil
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return nil, ErrNotFound
+		if !os.IsNotExist(err) {
+			return nil, err
 		}
-		dir = parent
-	}
-}
-
-func modulePath(goModPath string) (string, error) {
-	f, err := os.Open(goModPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "module ") {
-			return strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "module ")), `"`), nil
+		if filepath.Dir(dir) == dir {
+			break
 		}
 	}
-	return "", fmt.Errorf("no module directive in %s", goModPath)
+	if findWorkspaceFile(physical) != "" {
+		return nil, ErrWorkspaceRoot
+	}
+	return nil, ErrNotFound
 }
 
 // EnsureLayout creates the .replai working directories and the self-ignoring

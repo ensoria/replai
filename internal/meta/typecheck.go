@@ -53,7 +53,7 @@ func runType(p *project.Project, st *session.State, arg string) ([]byte, int) {
 	if err != nil {
 		return errOutput(envelope.KindCompile, err.Error(), "", exitError)
 	}
-	pkg, errData, exit := load(p, "file="+res.MainPath)
+	pkg, errData, exit := load(p, res.Dir)
 	if errData != nil {
 		return errData, exit
 	}
