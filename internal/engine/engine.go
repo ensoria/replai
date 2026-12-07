@@ -329,6 +329,9 @@ func (e *Engine) assemble(sn *parse.Snippet, res *codegen.Result, run *runner.Re
 	default:
 		env.Values = run.Wire.Values
 	}
+	if run.Wire.ValueJSONTruncated {
+		env.MarkValueJSONTruncated()
+	}
 	return env, ExitOK
 }
 

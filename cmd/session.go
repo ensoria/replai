@@ -22,14 +22,14 @@ var sessionStartCmd = &cobra.Command{
 	Short: "Create a session and print its id",
 	Args:  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		_, p, err := newEngine()
+		_, p, err := newEngine(cmd)
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		st, err := sessionStore(p).Create(p.Root)
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		printJSON(&sessionStartOut{OK: true, SessionID: st.ID, Project: p.Root, Note: reExecutionNote})
@@ -48,13 +48,13 @@ var sessionEvalCmd = &cobra.Command{
 	Short: "Evaluate a snippet with the session state (variables, imports) applied",
 	Args:  cobra.RangeArgs(1, 2),
 	Run: func(cmd *cobra.Command, args []string) {
-		input, ok := resolveInput(args[1:])
+		input, ok := resolveInput(cmd, args[1:])
 		if !ok {
 			return
 		}
-		eng, p, err := newEngine()
+		eng, p, err := newEngine(cmd)
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		store := sessionStore(p)
@@ -69,7 +69,7 @@ var sessionEvalCmd = &cobra.Command{
 			}, nil
 		})
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		printOutcome(out)
@@ -81,15 +81,15 @@ var sessionVarsCmd = &cobra.Command{
 	Short: "List session variables with their types",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		eng, p, err := newEngine()
+		eng, p, err := newEngine(cmd)
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		store := sessionStore(p)
 		st, err := store.Load(args[0])
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		printOutcome(eng.Eval(st, ":vars"))
@@ -101,14 +101,14 @@ var sessionLogCmd = &cobra.Command{
 	Short: "Replay the session log (every input with its output envelope)",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		_, p, err := newEngine()
+		_, p, err := newEngine(cmd)
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		records, err := sessionStore(p).ReadLog(args[0])
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		printJSON(&sessionLogOut{OK: true, SessionID: args[0], Log: records})
@@ -126,13 +126,13 @@ var sessionEndCmd = &cobra.Command{
 	Short: "Delete a session and its log",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		_, p, err := newEngine()
+		_, p, err := newEngine(cmd)
 		if err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		if err := sessionStore(p).Delete(args[0]); err != nil {
-			failUsage(err.Error(), "")
+			failUsage(cmd, err.Error(), "")
 			return
 		}
 		printJSON(&sessionEndOut{OK: true, Ended: args[0]})
@@ -145,5 +145,7 @@ type sessionEndOut struct {
 }
 
 func init() {
+	addOutputLimit(sessionEvalCmd)
+	addOutputLimit(sessionVarsCmd)
 	sessionCmd.AddCommand(sessionStartCmd, sessionEvalCmd, sessionVarsCmd, sessionLogCmd, sessionEndCmd)
 }

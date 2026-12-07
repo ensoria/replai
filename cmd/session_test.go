@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -19,13 +21,24 @@ const (
 	sessionLockProbe   = 500 * time.Millisecond
 )
 
+type cliTestValue struct {
+	JSON json.RawMessage `json:"json"`
+}
+
 type cliTestResponse struct {
-	OK        bool   `json:"ok"`
-	SessionID string `json:"session_id"`
-	Type      string `json:"type"`
-	Value     *struct {
-		JSON json.RawMessage `json:"json"`
-	} `json:"value"`
+	Body            []byte          `json:"-"`
+	OK              bool            `json:"ok"`
+	SessionID       string          `json:"session_id"`
+	Type            string          `json:"type"`
+	Stdout          string          `json:"stdout"`
+	Value           *cliTestValue   `json:"value"`
+	Values          []*cliTestValue `json:"values"`
+	Truncated       bool            `json:"truncated"`
+	TruncatedFields []string        `json:"truncated_fields"`
+	Error           *struct {
+		Kind    string `json:"kind"`
+		Message string `json:"message"`
+	} `json:"error"`
 	Vars []struct {
 		Name string `json:"name"`
 	} `json:"vars"`
@@ -50,7 +63,8 @@ func waitCLI(ctx SpecContext, done <-chan *cliTestResult, exit int) *cliTestResp
 		Expect(result.Err).NotTo(HaveOccurred())
 		Expect(exit).To(BeZero(), string(result.Stdout)+result.Stderr)
 	}
-	response := &cliTestResponse{}
+	Expect(result.Stdout).To(HaveSuffix("\n"))
+	response := &cliTestResponse{Body: bytes.TrimSuffix(result.Stdout, []byte{'\n'})}
 	Expect(json.Unmarshal(result.Stdout, response)).To(Succeed(), string(result.Stdout)+result.Stderr)
 	Expect(response.OK).To(Equal(exit == 0), string(result.Stdout))
 	return response
@@ -188,4 +202,114 @@ x := 42`
 		Expect(waitCLI(ctx, startCLI(ctx, "session", "log", id), 0).Log).To(HaveLen(3))
 		Expect(waitCLI(ctx, startCLI(ctx, "session", "vars", id), 0).Vars).To(HaveLen(1))
 	}, SpecTimeout(sessionTestTimeout))
+
+	It("checks output limits before resolving input or mutating a session", func(ctx SpecContext) {
+		id := startSession(ctx)
+		for _, limit := range []string{"255", "-1"} {
+			bad := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", limit, "-f", "missing-file"), 2)
+			Expect(bad.Error).NotTo(BeNil())
+			Expect(bad.Error.Message).To(ContainSubstring("--max-output"))
+			waitCLI(ctx, startCLI(ctx, "session", "eval", id, "--max-output", limit, "x := 42"), 2)
+		}
+		Expect(waitCLI(ctx, startCLI(ctx, "session", "vars", id), 0).Vars).To(BeEmpty())
+		Expect(waitCLI(ctx, startCLI(ctx, "session", "log", id), 0).Log).To(BeEmpty())
+		missing := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", "256", "-f", strings.Repeat("path/", 100)+"missing"), 2)
+		Expect(len(missing.Body)).To(BeNumerically("<=", 256))
+		Expect(missing.Error).NotTo(BeNil())
+		Expect(missing.Error.Kind).To(Equal("internal"))
+		Expect(missing.Truncated).To(BeTrue())
+		bad := waitCLI(ctx, startCLI(ctx, "session", "end", id, "--max-output", "256"), 2)
+		Expect(bad.Error).NotTo(BeNil())
+		Expect(bad.Error.Message).To(ContainSubstring("unknown flag"))
+		Expect(waitCLI(ctx, startCLI(ctx, "session", "vars", id), 0).Vars).To(BeEmpty())
+	}, SpecTimeout(sessionTestTimeout))
+
+	It("applies the byte limit to JSON bodies while leaving CLI help complete", func(ctx SpecContext) {
+		full := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", "0", ":help"), 0)
+		Expect(len(full.Body)).To(BeNumerically(">", 256))
+		exact := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", strconv.Itoa(len(full.Body)), ":help"), 0)
+		Expect(exact.Body).To(Equal(full.Body))
+		for _, limit := range []int{len(full.Body) - 1, 256} {
+			trimmed := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", strconv.Itoa(limit), ":help"), 0)
+			Expect(len(trimmed.Body)).To(BeNumerically("<=", limit))
+			Expect(trimmed.Truncated).To(BeTrue())
+			Expect(trimmed.TruncatedFields).To(ContainElement("meta"))
+		}
+		help := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", "256", "--help", "--json"), 0)
+		Expect(len(help.Body)).To(BeNumerically(">", 256))
+		Expect(help.Truncated).To(BeFalse())
+	}, SpecTimeout(sessionTestTimeout))
+
+	It("preserves the error kind and exit code at the minimum output limit", func(ctx SpecContext) {
+		cases := []struct {
+			Input   string
+			Kind    string
+			Exit    int
+			Timeout string
+		}{
+			{Input: strings.Repeat("undefinedName", 60), Kind: "compile", Exit: 1},
+			{Input: `panic(strings.Repeat("\x00", 6000))`, Kind: "panic", Exit: 1},
+			{Input: ":" + strings.Repeat("unknown", 100), Kind: "internal", Exit: 2},
+			{Input: `fmt.Print(strings.Repeat("界\x00", 800))
+for {}`, Kind: "timeout", Exit: 124, Timeout: "1s"},
+		}
+		for _, tc := range cases {
+			args := []string{"eval", "--max-output", "256"}
+			if tc.Timeout != "" {
+				args = append(args, "--timeout", tc.Timeout)
+			}
+			out := waitCLI(ctx, startCLI(ctx, append(args, tc.Input)...), tc.Exit)
+			Expect(len(out.Body)).To(BeNumerically("<=", 256))
+			Expect(out.Error).NotTo(BeNil())
+			Expect(out.Error.Kind).To(Equal(tc.Kind))
+			Expect(out.Error.Message).NotTo(BeEmpty())
+		}
+	}, SpecTimeout(sessionTestTimeout))
+
+	It("records a shortened success response together with the updated session", func(ctx SpecContext) {
+		id := startSession(ctx)
+		name := strings.Repeat("variable", 40)
+		evaluated := waitCLI(ctx, startCLI(ctx, "session", "eval", id, "--max-output", "256", name+" := 42"), 0)
+		Expect(len(evaluated.Body)).To(BeNumerically("<=", 256))
+		Expect(evaluated.Truncated).To(BeTrue())
+		Expect(evaluated.TruncatedFields).To(ContainElement("envelope"))
+		history := waitCLI(ctx, startCLI(ctx, "session", "log", id), 0)
+		Expect(history.Log).To(HaveLen(1))
+		record := &struct{ Output json.RawMessage }{}
+		Expect(json.Unmarshal(history.Log[0], record)).To(Succeed())
+		Expect(record.Output).To(MatchJSON(evaluated.Body))
+		state := waitCLI(ctx, startCLI(ctx, "session", "vars", id), 0)
+		Expect(state.Vars).To(HaveLen(1))
+		Expect(state.Vars[0].Name).To(Equal(name))
+		vars := waitCLI(ctx, startCLI(ctx, "session", "vars", id, "--max-output", "256"), 0)
+		Expect(len(vars.Body)).To(BeNumerically("<=", 256))
+		Expect(vars.TruncatedFields).To(ContainElement("meta"))
+	}, SpecTimeout(sessionTestTimeout))
+
+	It("reports the child's value JSON limit even when the parent limit is disabled", func(ctx SpecContext) {
+		for _, tc := range []struct {
+			Input string
+			Field string
+		}{
+			{`strings.Repeat("x", 262143)`, "value.json"},
+			{`func() (string, int) { return strings.Repeat("x", 262143), 42 }()`, "values[].json"},
+		} {
+			result := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", "0", tc.Input), 0)
+			Expect(result.Truncated).To(BeTrue())
+			Expect(result.TruncatedFields).To(Equal([]string{tc.Field}))
+			Expect(result.Body).NotTo(ContainSubstring("json_truncated"))
+			if result.Value != nil {
+				Expect(result.Value.JSON).To(BeEmpty())
+			} else {
+				Expect(result.Values).To(HaveLen(2))
+				Expect(result.Values[0].JSON).To(BeEmpty())
+				Expect(string(result.Values[1].JSON)).To(Equal("42"))
+			}
+		}
+		unsupported := waitCLI(ctx, startCLI(ctx, "eval", "--max-output", "0", "make(chan int)"), 0)
+		Expect(unsupported.Value).NotTo(BeNil())
+		Expect(unsupported.Value.JSON).To(BeEmpty())
+		Expect(unsupported.Truncated).To(BeFalse())
+	}, SpecTimeout(sessionTestTimeout))
+
 })

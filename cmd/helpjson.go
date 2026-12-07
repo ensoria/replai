@@ -37,7 +37,7 @@ type helpOut struct {
 func printHelpJSON(c *cobra.Command) {
 	data, err := json.Marshal(&helpOut{OK: true, Command: describeCommand(c)})
 	if err != nil {
-		printEnvelope(envelope.NewError(envelope.KindInternal, err.Error()))
+		printEnvelope(envelope.NewError(envelope.KindInternal, err.Error()), 0)
 		exitCode = engine.ExitUsage
 		return
 	}

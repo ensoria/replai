@@ -103,12 +103,71 @@ var _ = Describe("Envelope", func() {
 			Expect(m["truncated_fields"]).To(ContainElement("error.suggestion"))
 		})
 
-		It("replaces oversized raw meta output with a truncation envelope", func() {
+		It("retains the evaluation schema and whole UTF-8 characters when trimming", func() {
+			env := envelope.New()
+			env.OK = true
+			env.Stdout = strings.Repeat("界", 1000)
+			data := env.Marshal(1000)
+			Expect(len(data)).To(BeNumerically("<=", 1000))
+			var m map[string]any
+			Expect(json.Unmarshal(data, &m)).To(Succeed())
+			Expect(m["ok"]).To(BeTrue())
+			Expect(m["stdout"]).To(HavePrefix("界"))
+			Expect(m["stdout"]).NotTo(ContainSubstring("\ufffd"))
+			Expect(m["truncated_fields"]).To(ContainElement("stdout"))
+			Expect(env.Stdout).To(Equal(strings.Repeat("界", 1000)))
+		})
+
+		It("keeps returned error status in a shortened evaluation value", func() {
+			env := envelope.New()
+			env.OK = true
+			message := strings.Repeat("long error", 1000)
+			env.Value = &evalrt.ReplaiValue{
+				Repr: "42", Type: "int",
+				Err: &evalrt.ReplaiErrValue{Message: message, Type: "*errors.errorString"},
+			}
+			data := env.Marshal(256)
+			Expect(len(data)).To(BeNumerically("<=", 256))
+			rendered := &envelope.Envelope{}
+			Expect(json.Unmarshal(data, rendered)).To(Succeed())
+			Expect(rendered.OK).To(BeTrue())
+			Expect(rendered.Value).NotTo(BeNil())
+			Expect(rendered.Value.Err).NotTo(BeNil())
+			Expect(rendered.Value.Err.Nil).To(BeFalse())
+			Expect(rendered.TruncatedFields).To(ContainElement("value.err.message"))
+			Expect(env.Value.Err.Message).To(Equal(message))
+		})
+
+		It("keeps the original diagnostic kind when the envelope must be shortened", func() {
+			env := envelope.NewError(envelope.KindPanic, "panic: "+strings.Repeat("\x00", 3000))
+			env.Defined = []string{strings.Repeat("x", 300)}
+			data := env.Marshal(256)
+			Expect(len(data)).To(BeNumerically("<=", 256))
+			var m map[string]any
+			Expect(json.Unmarshal(data, &m)).To(Succeed())
+			Expect(m["ok"]).To(BeFalse())
+			Expect(m["error"]).To(HaveKeyWithValue("kind", "panic"))
+			Expect(m["error"]).To(HaveKeyWithValue("message", Not(BeEmpty())))
+			Expect(m["truncated_fields"]).To(ContainElement("envelope"))
+		})
+
+		It("keeps the reason for oversized meta errors", func() {
+			raw := []byte(`{"ok":false,"error":{"kind":"compile","message":"` + strings.Repeat("x", 5000) + `"}}`)
+			data := envelope.MarshalRaw(raw, 256)
+			Expect(len(data)).To(BeNumerically("<=", 256))
+			var m map[string]any
+			Expect(json.Unmarshal(data, &m)).To(Succeed())
+			Expect(m["ok"]).To(BeFalse())
+			Expect(m["error"]).To(HaveKeyWithValue("kind", "compile"))
+			Expect(m["truncated_fields"]).To(ContainElement("meta"))
+		})
+
+		It("preserves the success of oversized meta output", func() {
 			data := envelope.MarshalRaw([]byte(`{"ok":true,"doc":"`+strings.Repeat("x", 5000)+`"}`), 1000)
 			Expect(len(data)).To(BeNumerically("<=", 1000))
 			var m map[string]any
 			Expect(json.Unmarshal(data, &m)).To(Succeed())
-			Expect(m["ok"]).To(BeFalse())
+			Expect(m["ok"]).To(BeTrue())
 			Expect(m["truncated"]).To(BeTrue())
 			Expect(m["truncated_fields"]).To(ContainElement("meta"))
 		})
