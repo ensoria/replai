@@ -40,6 +40,33 @@ var _ = Describe("EnsureSiblingWork", func() {
 		Expect(content).To(ContainSubstring(filepath.Join(parent, "lib")))
 	})
 
+	DescribeTable("handles malformed sibling modules according to the requested import", func(brokenRequested bool) {
+		brokenDir := filepath.Join(parent, "broken")
+		writeFile(filepath.Join(brokenDir, "go.mod"), "module example.com/broken\n\ngo invalid\n")
+		writeFile(filepath.Join(parent, "lib", "go.mod"), "module example.com/lib\n\ngo 1.26.4\n")
+		p, err := project.Find(root)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(p.EnsureLayout()).To(Succeed())
+
+		if brokenRequested {
+			created, err := p.EnsureSiblingWork("example.com/broken/subpkg")
+			Expect(err).To(MatchError(ContainSubstring(filepath.Join(brokenDir, "go.mod"))))
+			Expect(created).To(BeFalse())
+			Expect(p.GoWorkPath()).NotTo(BeAnExistingFile())
+			return
+		}
+		created, err := p.EnsureSiblingWork("example.com/lib/subpkg")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(created).To(BeTrue())
+		body, err := os.ReadFile(p.GoWorkPath())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(body)).To(ContainSubstring(filepath.Join(parent, "lib")))
+		Expect(string(body)).NotTo(ContainSubstring(brokenDir))
+	},
+		Entry("the requested sibling is malformed", true),
+		Entry("an unrelated sibling is malformed", false),
+	)
+
 	It("does nothing when there are no sibling modules", func() {
 		p, err := project.Find(root)
 		Expect(err).NotTo(HaveOccurred())

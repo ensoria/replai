@@ -93,32 +93,20 @@ func (p *Project) EnsureSiblingWork(importPath string) (bool, error) {
 			continue
 		}
 		dir := filepath.Join(parent, entry.Name())
-		path := filepath.Join(dir, goModFile)
-		data, err := os.ReadFile(path)
-		if os.IsNotExist(err) {
-			continue
-		}
+		module, matches, err := p.readWorkspaceModule(dir, importPath)
 		if err != nil {
 			return false, err
 		}
-		module := modfile.ModulePath(data)
-		if module == "" {
-			continue
-		}
-		matches := dir != p.Root && (importPath == module || strings.HasPrefix(importPath, module+"/"))
-		file, err := modfile.ParseLax(path, data, nil)
-		if err != nil {
-			if matches || dir == p.Root {
-				return false, err
-			}
+		if module == nil {
 			continue
 		}
 		foundSibling = foundSibling || matches
-		if file.Go != nil && version.Compare("go"+file.Go.Version, "go"+goVersion) > 0 {
-			goVersion = file.Go.Version
+		if module.Go != nil && version.Compare("go"+module.Go.Version, "go"+goVersion) > 0 {
+			goVersion = module.Go.Version
 		}
 		work.AddNewUse(dir, "")
 	}
+
 	if !foundSibling {
 		return false, nil
 	}
@@ -133,6 +121,28 @@ func (p *Project) EnsureSiblingWork(importPath string) (bool, error) {
 	}
 	p.workspace = path
 	return true, nil
+}
+
+func (p *Project) readWorkspaceModule(dir, importPath string) (*modfile.File, bool, error) {
+	path := filepath.Join(dir, goModFile)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	module := modfile.ModulePath(data)
+	if module == "" {
+		return nil, false, nil
+	}
+
+	matches := dir != p.Root && (importPath == module || strings.HasPrefix(importPath, module+"/"))
+	file, err := modfile.ParseLax(path, data, nil)
+	if err != nil && !matches && dir != p.Root {
+		return nil, false, nil
+	}
+	return file, matches, err
 }
 
 func writeWorkspace(path string, data []byte) error {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,12 +88,14 @@ func (e *Engine) trySiblingWorkspace(st *session.State, sn *parse.Snippet, attem
 			continue
 		}
 		created, err := e.Project.EnsureSiblingWork(path)
-		if created {
-			attempt.workspaceRetried = true
-		}
-		if created || err != nil {
+		if err != nil {
 			return created, err
 		}
+		if !created {
+			continue
+		}
+		attempt.workspaceRetried = true
+		return true, nil
 	}
 	return false, nil
 }
@@ -115,11 +118,7 @@ type Outcome struct {
 // Eval classifies and evaluates one snippet. st may be nil for one-shot
 // evaluation; when non-nil it is mutated (entries appended) on success.
 func (e *Engine) Eval(st *session.State, input string) *Outcome {
-	vars := map[string]bool{}
-	if st != nil {
-		vars = st.VarNames()
-	}
-	sn, err := parse.Classify(input, vars)
+	sn, err := parse.Classify(input, sessionVars(st))
 	if err != nil {
 		return e.parseFailure(err)
 	}
@@ -174,51 +173,69 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, attempt *eval
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}
 
-	if e.Opts.Restrict {
-		if blocked := e.restrictedImport(res.Imports); blocked != "" {
-			env := envelope.NewError(envelope.KindInternal,
-				fmt.Sprintf("import %q is blocked by --restrict (static check; blocked: %s)", blocked, strings.Join(restrictedImports, ", ")))
-			env.Error.Suggestion = "drop --restrict to allow file/network/exec access"
-			return env, ExitUsage
-		}
+	if blocked := e.restrictedImport(res.Imports); blocked != "" {
+		env := envelope.NewError(envelope.KindInternal,
+			fmt.Sprintf("import %q is blocked by --restrict (static check; blocked: %s)", blocked, strings.Join(restrictedImports, ", ")))
+		env.Error.Suggestion = "drop --restrict to allow file/network/exec access"
+		return env, ExitUsage
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 	defer cancel()
 	bin := filepath.Join(attempt.dir, runnerBinName)
-	if err := runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv()); err != nil {
-		be, ok := err.(*runner.BuildError)
-		if !ok {
-			return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
-		}
-		created, workErr := e.trySiblingWorkspace(st, sn, attempt, be.Stderr)
-		if workErr != nil {
-			return envelope.NewError(envelope.KindInternal, workErr.Error()), ExitUsage
-		}
-		if created {
-			return e.evalSnippet(st, sn, attempt)
-		}
-		// Transparent retry: a void call cannot be captured as a value, so
-		// re-evaluate the snippet as statements.
-		captured := sn.Kind == parse.KindExpr || sn.TailExpr != ""
-		if !attempt.voidRetried && captured && strings.Contains(be.Stderr, voidValueMarker) {
-			vars := map[string]bool{}
-			if st != nil {
-				vars = st.VarNames()
-			}
-			if stmtSn, perr := parse.AsStmts(fullSource(sn), vars); perr == nil {
-				stmtSn.Imports = sn.Imports
-				attempt.voidRetried = true
-				env, exit := e.evalSnippet(st, stmtSn, attempt)
-				if exit == ExitOK {
-					*sn = *stmtSn
-				}
-				return env, exit
-			}
-		}
-		return e.buildFailure(st, sn, res, be.Stderr), ExitEval
+	err = runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv())
+	if err == nil {
+		return e.runSnippet(sn, res, bin)
 	}
 
+	be, ok := err.(*runner.BuildError)
+	if !ok {
+		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
+	}
+	created, workErr := e.trySiblingWorkspace(st, sn, attempt, be.Stderr)
+	if workErr != nil {
+		return envelope.NewError(envelope.KindInternal, workErr.Error()), ExitUsage
+	}
+	if created {
+		return e.evalSnippet(st, sn, attempt)
+	}
+
+	statements := attempt.retryAsStatements(st, sn, be.Stderr)
+	if statements == nil {
+		return e.buildFailure(st, sn, res, be.Stderr), ExitEval
+	}
+	env, exit := e.evalSnippet(st, statements, attempt)
+	if exit == ExitOK {
+		*sn = *statements
+	}
+	return env, exit
+}
+
+// retryAsStatements handles a void call that was initially compiled in a
+// position that required a value.
+func (attempt *evaluationAttempt) retryAsStatements(st *session.State, sn *parse.Snippet, diagnostic string) *parse.Snippet {
+	captured := sn.Kind == parse.KindExpr || sn.TailExpr != ""
+	if attempt.voidRetried || !captured || !strings.Contains(diagnostic, voidValueMarker) {
+		return nil
+	}
+
+	statements, err := parse.AsStmts(fullSource(sn), sessionVars(st))
+	if err != nil {
+		return nil
+	}
+	statements.Imports = sn.Imports
+	attempt.voidRetried = true
+	return statements
+}
+
+func sessionVars(st *session.State) map[string]bool {
+	if st != nil {
+		return st.VarNames()
+	}
+	return map[string]bool{}
+}
+
+func (e *Engine) runSnippet(sn *parse.Snippet, res *codegen.Result, bin string) (*envelope.Envelope, int) {
 	run, err := runner.Run(e.Project.Root, bin, append(e.Project.WorkEnv(), e.runEnv()...), e.Opts.Timeout)
 	if err != nil {
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
@@ -227,11 +244,14 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, attempt *eval
 }
 
 func (e *Engine) restrictedImport(imports map[string]string) string {
+	if !e.Opts.Restrict {
+		return ""
+	}
 	for _, path := range imports {
-		for _, blocked := range restrictedImports {
-			if path == blocked || strings.HasPrefix(path, blocked+"/") {
-				return path
-			}
+		if slices.ContainsFunc(restrictedImports, func(blocked string) bool {
+			return path == blocked || strings.HasPrefix(path, blocked+"/")
+		}) {
+			return path
 		}
 	}
 	return ""

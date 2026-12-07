@@ -124,6 +124,21 @@ var _ = Describe("Engine (end-to-end against the fixture project)", Label("e2e")
 		Expect(env.Stdout).To(Equal("void called\n"))
 	})
 
+	It("keeps a void-retried snippet replayable as a session statement", func() {
+		st := &session.State{}
+		out, exit := eval(st, "widget.Void()")
+		Expect(exit).To(Equal(engine.ExitOK))
+		Expect(out.Stdout).To(Equal("void called\n"))
+		Expect(st.Entries).To(HaveLen(1))
+		Expect(st.Entries[0].Kind).To(Equal("stmt"))
+
+		out, exit = eval(st, "1 + 2")
+		Expect(exit).To(Equal(engine.ExitOK))
+		Expect(out.Stdout).To(BeEmpty())
+		Expect(out.Value).NotTo(BeNil())
+		Expect(out.Value.Repr).To(Equal("3"))
+	})
+
 	It("captures the trailing expression of a statement block", func() {
 		env, exit := eval(nil, "x := 2\ny := 3\nx * y")
 		Expect(exit).To(Equal(engine.ExitOK))

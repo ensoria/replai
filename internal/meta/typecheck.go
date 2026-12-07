@@ -88,44 +88,55 @@ func captureArgType(pkg *packages.Package) string {
 		return ""
 	}
 	for _, file := range pkg.Syntax {
-		var result string
-		ast.Inspect(file, func(n ast.Node) bool {
-			if result != "" {
-				return false
-			}
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			ident, ok := call.Fun.(*ast.Ident)
-			if !ok || ident.Name != captureFuncName || len(call.Args) == 0 {
-				return true
-			}
-			var parts []string
-			for _, arg := range call.Args {
-				tv, ok := pkg.TypesInfo.Types[arg]
-				if !ok || tv.Type == nil {
-					continue
-				}
-				parts = append(parts, typeString(tv.Type))
-			}
-			result = strings.Join(parts, ", ")
-			return false
-		})
-		if result != "" {
+		if result := findCaptureType(file, pkg.TypesInfo); result != "" {
 			return result
 		}
 	}
 	return ""
 }
 
-func typeString(t types.Type) string {
-	if tuple, ok := t.(*types.Tuple); ok {
-		parts := make([]string, tuple.Len())
-		for i := 0; i < tuple.Len(); i++ {
-			parts[i] = types.TypeString(tuple.At(i).Type(), fullQualifier)
+func findCaptureType(file *ast.File, info *types.Info) string {
+	var result string
+	ast.Inspect(file, func(node ast.Node) bool {
+		if result != "" {
+			return false
 		}
-		return "(" + strings.Join(parts, ", ") + ")"
+		call, ok := node.(*ast.CallExpr)
+		if !ok || !isCaptureCall(call) {
+			return true
+		}
+		result = argumentTypes(call.Args, info)
+		return false
+	})
+	return result
+}
+
+func isCaptureCall(call *ast.CallExpr) bool {
+	ident, ok := call.Fun.(*ast.Ident)
+	return ok && ident.Name == captureFuncName && len(call.Args) > 0
+}
+
+func argumentTypes(args []ast.Expr, info *types.Info) string {
+	var parts []string
+	for _, arg := range args {
+		tv, ok := info.Types[arg]
+		if !ok || tv.Type == nil {
+			continue
+		}
+		parts = append(parts, typeString(tv.Type))
 	}
-	return types.TypeString(t, fullQualifier)
+	return strings.Join(parts, ", ")
+}
+
+func typeString(t types.Type) string {
+	tuple, ok := t.(*types.Tuple)
+	if !ok {
+		return types.TypeString(t, fullQualifier)
+	}
+
+	parts := make([]string, tuple.Len())
+	for i := range parts {
+		parts[i] = types.TypeString(tuple.At(i).Type(), fullQualifier)
+	}
+	return "(" + strings.Join(parts, ", ") + ")"
 }

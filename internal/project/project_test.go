@@ -59,6 +59,16 @@ var _ = Describe("Find", func() {
 		Expect(p.ModulePath).To(Equal("example.com/proj"))
 	})
 
+	It("reports a missing module declaration in the nearest go.mod", func() {
+		dir := filepath.Join(root, "nested")
+		path := filepath.Join(dir, "go.mod")
+		writeFile(path, "go 1.26.4\n")
+
+		p, err := project.Find(dir)
+		Expect(p).To(BeNil())
+		Expect(err).To(MatchError(ContainSubstring("no module directive in " + path)))
+	})
+
 	It("reports a missing project", func() {
 		_, err := project.Find(GinkgoT().TempDir())
 		Expect(err).To(MatchError(ContainSubstring("no go.mod")))

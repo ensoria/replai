@@ -52,29 +52,36 @@ func Find(start string) (*Project, error) {
 		return nil, err
 	}
 
-	for dir := physical; ; dir = filepath.Dir(dir) {
-		path := filepath.Join(dir, goModFile)
-		data, err := os.ReadFile(path)
-		if err == nil {
-			module := modfile.ModulePath(data)
-			if module == "" {
-				return nil, fmt.Errorf("no module directive in %s", path)
-			}
-			p := &Project{Root: dir, ModulePath: module}
-			p.selectWorkspace()
-			return p, nil
-		}
-		if !os.IsNotExist(err) {
-			return nil, err
-		}
-		if filepath.Dir(dir) == dir {
-			break
-		}
-	}
-	if findWorkspaceFile(physical) != "" {
+	dir, data, err := findModule(physical)
+	if err == ErrNotFound && findWorkspaceFile(physical) != "" {
 		return nil, ErrWorkspaceRoot
 	}
-	return nil, ErrNotFound
+	if err != nil {
+		return nil, err
+	}
+
+	module := modfile.ModulePath(data)
+	if module == "" {
+		return nil, fmt.Errorf("no module directive in %s", filepath.Join(dir, goModFile))
+	}
+	p := &Project{Root: dir, ModulePath: module}
+	p.selectWorkspace()
+	return p, nil
+}
+
+func findModule(start string) (string, []byte, error) {
+	for dir := start; ; dir = filepath.Dir(dir) {
+		data, err := os.ReadFile(filepath.Join(dir, goModFile))
+		if err == nil {
+			return dir, data, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", nil, err
+		}
+		if filepath.Dir(dir) == dir {
+			return "", nil, ErrNotFound
+		}
+	}
 }
 
 // EnsureLayout creates the .replai working directories and the self-ignoring

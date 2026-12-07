@@ -6,6 +6,7 @@ import (
 	"go/doc"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,18 +26,24 @@ func load(p *project.Project, pattern string) (*packages.Package, []byte, int) {
 		data, exit := errOutput(envelope.KindInternal, fmt.Sprintf("failed to load %q: %v", pattern, err), "", exitError)
 		return nil, data, exit
 	}
-	if len(pkgs) > 0 {
-		pkg := pkgs[0]
-		for _, e := range pkg.Errors {
-			if e.Kind == packages.ListError {
-				data, exit := errOutput(envelope.KindInternal, e.Msg, "", exitError)
-				return nil, data, exit
-			}
-		}
-		if pkg.Types != nil {
-			return pkg, nil, exitOK
+	if len(pkgs) == 0 {
+		return packageNotFound(p, pattern)
+	}
+
+	pkg := pkgs[0]
+	for _, diagnostic := range pkg.Errors {
+		if diagnostic.Kind == packages.ListError {
+			data, exit := errOutput(envelope.KindInternal, diagnostic.Msg, "", exitError)
+			return nil, data, exit
 		}
 	}
+	if pkg.Types == nil {
+		return packageNotFound(p, pattern)
+	}
+	return pkg, nil, exitOK
+}
+
+func packageNotFound(p *project.Project, pattern string) (*packages.Package, []byte, int) {
 	data, exit := errOutput(envelope.KindInternal, fmt.Sprintf("package %q not found from %s", pattern, p.Root),
 		"use a full import path (e.g. github.com/ensoria/rest) or a relative one (./pkg/foo)", exitError)
 	return nil, data, exit
@@ -69,8 +76,12 @@ func runFuncs(p *project.Project, arg string) ([]byte, int) {
 	if errData != nil {
 		return errData, exit
 	}
-	docs := collectDocs(pkg)
-	scope := pkg.Types.Scope()
+	funcs := exportedFunctions(pkg.Types.Scope(), collectDocs(pkg))
+	sort.Slice(funcs, func(i, j int) bool { return funcs[i].Name < funcs[j].Name })
+	return marshal(&funcsOut{OK: true, Package: pkg.PkgPath, Functions: funcs}, exitOK)
+}
+
+func exportedFunctions(scope *types.Scope, docs map[string]string) []*funcInfo {
 	funcs := []*funcInfo{}
 	for _, name := range scope.Names() {
 		if !token.IsExported(name) {
@@ -78,32 +89,34 @@ func runFuncs(p *project.Project, arg string) ([]byte, int) {
 		}
 		switch obj := scope.Lookup(name).(type) {
 		case *types.Func:
-			funcs = append(funcs, &funcInfo{
-				Name:      name,
-				Signature: types.ObjectString(obj, shortQualifier),
-				Doc:       docs[name],
-			})
+			funcs = append(funcs, newFuncInfo(name, obj, docs[name]))
 		case *types.TypeName:
-			named, ok := obj.Type().(*types.Named)
-			if !ok {
-				continue
-			}
-			for i := 0; i < named.NumMethods(); i++ {
-				m := named.Method(i)
-				if !m.Exported() {
-					continue
-				}
-				key := name + "." + m.Name()
-				funcs = append(funcs, &funcInfo{
-					Name:      key,
-					Signature: types.ObjectString(m, shortQualifier),
-					Doc:       docs[key],
-				})
-			}
+			funcs = append(funcs, exportedMethods(obj, docs)...)
 		}
 	}
-	sort.Slice(funcs, func(i, j int) bool { return funcs[i].Name < funcs[j].Name })
-	return marshal(&funcsOut{OK: true, Package: pkg.PkgPath, Functions: funcs}, exitOK)
+	return funcs
+}
+
+func exportedMethods(obj *types.TypeName, docs map[string]string) []*funcInfo {
+	named, ok := obj.Type().(*types.Named)
+	if !ok {
+		return nil
+	}
+
+	var methods []*funcInfo
+	for i := 0; i < named.NumMethods(); i++ {
+		method := named.Method(i)
+		if !method.Exported() {
+			continue
+		}
+		name := obj.Name() + "." + method.Name()
+		methods = append(methods, newFuncInfo(name, method, docs[name]))
+	}
+	return methods
+}
+
+func newFuncInfo(name string, fn *types.Func, doc string) *funcInfo {
+	return &funcInfo{Name: name, Signature: types.ObjectString(fn, shortQualifier), Doc: doc}
 }
 
 // collectDocs maps "Func" and "Type.Method" to the first line of their doc
@@ -116,16 +129,22 @@ func collectDocs(pkg *packages.Package) map[string]string {
 			if !ok || fd.Doc == nil {
 				continue
 			}
-			key := fd.Name.Name
-			if fd.Recv != nil && len(fd.Recv.List) > 0 {
-				if recv := recvTypeName(fd.Recv.List[0].Type); recv != "" {
-					key = recv + "." + fd.Name.Name
-				}
-			}
-			out[key] = firstLine(fd.Doc.Text())
+			out[funcDocKey(fd)] = firstLine(fd.Doc.Text())
 		}
 	}
 	return out
+}
+
+func funcDocKey(fn *ast.FuncDecl) string {
+	name := fn.Name.Name
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return name
+	}
+	receiver := recvTypeName(fn.Recv.List[0].Type)
+	if receiver == "" {
+		return name
+	}
+	return receiver + "." + name
 }
 
 func recvTypeName(expr ast.Expr) string {
@@ -236,38 +255,51 @@ func packageDoc(pkg *packages.Package, symbol string) (string, error) {
 	if symbol == "" {
 		return strings.TrimSpace(dp.Doc), nil
 	}
-	for _, f := range dp.Funcs {
-		if f.Name == symbol {
-			return strings.TrimSpace(f.Doc), nil
+	for _, fn := range dp.Funcs {
+		if fn.Name == symbol {
+			return strings.TrimSpace(fn.Doc), nil
 		}
 	}
-	for _, t := range dp.Types {
-		if t.Name == symbol {
-			return strings.TrimSpace(t.Doc), nil
-		}
-		for _, m := range append(t.Methods, t.Funcs...) {
-			if t.Name+"."+m.Name == symbol || m.Name == symbol {
-				return strings.TrimSpace(m.Doc), nil
-			}
+	for _, typ := range dp.Types {
+		if text, found := typeDoc(typ, symbol); found {
+			return strings.TrimSpace(text), nil
 		}
 	}
-	for _, vals := range [][]*doc.Value{dp.Consts, dp.Vars} {
-		for _, v := range vals {
-			for _, name := range v.Names {
-				if name == symbol {
-					return strings.TrimSpace(v.Doc), nil
-				}
-			}
-		}
+	if text, found := valueDoc(dp.Consts, symbol); found {
+		return strings.TrimSpace(text), nil
+	}
+	if text, found := valueDoc(dp.Vars, symbol); found {
+		return strings.TrimSpace(text), nil
 	}
 	return "", fmt.Errorf("symbol %s not found in %s", symbol, pkg.PkgPath)
+}
+
+func typeDoc(typ *doc.Type, symbol string) (string, bool) {
+	if typ.Name == symbol {
+		return typ.Doc, true
+	}
+	for _, member := range append(typ.Methods, typ.Funcs...) {
+		if member.Name == symbol || typ.Name+"."+member.Name == symbol {
+			return member.Doc, true
+		}
+	}
+	return "", false
+}
+
+func valueDoc(values []*doc.Value, symbol string) (string, bool) {
+	for _, value := range values {
+		if slices.Contains(value.Names, symbol) {
+			return value.Doc, true
+		}
+	}
+	return "", false
 }
 
 // splitSymbol splits "pkg/path.Symbol" at the last dot after the last slash.
 func splitSymbol(arg string) (string, string, bool) {
 	lastSlash := strings.LastIndexByte(arg, '/')
 	lastDot := strings.LastIndexByte(arg, '.')
-	if lastDot <= lastSlash || lastDot < 0 || lastDot == len(arg)-1 {
+	if lastDot <= lastSlash || lastDot == len(arg)-1 {
 		return "", "", false
 	}
 	return arg[:lastDot], arg[lastDot+1:], true
