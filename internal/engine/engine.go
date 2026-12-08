@@ -174,7 +174,7 @@ func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, attempt *eval
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}
 
-	if blocked := e.restrictedImport(res.Imports); blocked != "" {
+	if blocked := e.restrictedImport(res.FinalImports); blocked != "" {
 		env := envelope.NewError(envelope.KindInternal,
 			fmt.Sprintf("import %q is blocked by --restrict (static check; blocked: %s)", blocked, strings.Join(restrictedImports, ", ")))
 		env.Error.Suggestion = "drop --restrict to allow file/network/exec access"
@@ -243,18 +243,23 @@ func (e *Engine) runSnippet(sn *parse.Snippet, res *codegen.Result, bin string) 
 	return e.assemble(sn, res, run)
 }
 
-func (e *Engine) restrictedImport(imports map[string]string) string {
+func (e *Engine) restrictedImport(imports []*parse.Import) string {
 	if !e.Opts.Restrict {
 		return ""
 	}
-	for _, path := range imports {
+	first := ""
+	for _, imported := range imports {
+		path := imported.Path
+		if first != "" && path >= first {
+			continue
+		}
 		if slices.ContainsFunc(restrictedImports, func(blocked string) bool {
 			return path == blocked || strings.HasPrefix(path, blocked+"/")
 		}) {
-			return path
+			first = path
 		}
 	}
-	return ""
+	return first
 }
 
 func (e *Engine) runEnv() []string {
@@ -284,7 +289,7 @@ func (e *Engine) buildFailure(st *session.State, sn *parse.Snippet, res *codegen
 		env.Error.Suggestion = "a prior session entry no longer compiles; fix it by redefining, or use :reset to clear the session"
 	}
 	if env.Error.Suggestion == "" {
-		env.Error.Suggestion = suggest.ForBuildError(e.Project, primary.Msg, res.Imports, e.localNames(st, sn))
+		env.Error.Suggestion = suggest.ForBuildError(e.Project, primary.Msg, res.ImportsByName, e.localNames(st, sn))
 	}
 	return env
 }

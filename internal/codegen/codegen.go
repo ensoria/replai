@@ -50,13 +50,13 @@ type LineRange struct {
 
 // Result describes the generated runner package.
 type Result struct {
-	Dir          string
-	MainPath     string
-	FilePaths    []string // all files to hand to `go build`, main.go first
-	LineMap      []*LineRange
-	AutoImports  []string          // import paths added by goimports resolution
-	Imports      map[string]string // package name/alias -> import path (final set)
-	FinalImports []*parse.Import   // the import block actually generated
+	Dir           string
+	MainPath      string
+	FilePaths     []string // all files to hand to `go build`, main.go first
+	LineMap       []*LineRange
+	AutoImports   []string          // import paths added by goimports resolution
+	ImportsByName map[string]string // qualifier to import path for diagnostic suggestions
+	FinalImports  []*parse.Import   // the generated import block, including blank imports
 }
 
 // CompileError is a body error surfaced during the goimports pass, already
@@ -85,12 +85,12 @@ func Generate(p *project.Project, st *session.State, sn *parse.Snippet, runDir s
 	}
 
 	res := &Result{
-		Dir:          runDir,
-		MainPath:     mainPath,
-		LineMap:      lineMap,
-		AutoImports:  autoImports,
-		Imports:      importMap(final),
-		FinalImports: final,
+		Dir:           runDir,
+		MainPath:      mainPath,
+		LineMap:       lineMap,
+		AutoImports:   autoImports,
+		ImportsByName: importMap(final),
+		FinalImports:  final,
 	}
 	if err := writeRunner(src, res); err != nil {
 		return nil, err
