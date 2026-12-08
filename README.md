@@ -47,24 +47,26 @@ The first command exits with code 0 and returns a JSON object with `ok: true` an
 
 ## Use replai with a coding agent
 
-Run the version checks and the evaluation example above in the shell the agent actually uses. On a hosted agent, install Go and replai in that environment. When GitHub Copilot cloud agent runs on GitHub Actions, use `.github/workflows/copilot-setup-steps.yml` to prepare the tools. [Copilot environment setup](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-environment)
+The agent needs shell access to the target Go module. Run the version checks and the evaluation example above in the shell the agent actually uses. For a hosted agent, install Go and replai in its execution environment.
+
+For GitHub Copilot cloud agent on GitHub Actions, install the tools in the `copilot-setup-steps` job in `.github/workflows/copilot-setup-steps.yml` on the repository's default branch. [Copilot environment setup](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-environment)
 
 For a first run, paste the following into the agent's chat. For ongoing use, add it to the project's existing instruction file.
 
 ```markdown
 When you need to inspect a Go package API or verify a small example at runtime,
 use the shell to run replai from the relevant Go module directory.
-Use `replai eval ':funcs fmt'` to inspect an API and `replai eval '1 + 2'` as a smoke test.
+For example, use `replai eval ':funcs fmt'` to inspect the fmt API and `replai eval '1 + 2'` as a smoke test.
 Use one-shot evaluation for an authorized check with side effects.
 If replai is unavailable, report that and use the project's usual Go tools.
 ```
 
-For a reusable workflow, copy the [replai Skill](AI_USAGE.md#reusable-agent-skill) into your repository and follow the [agent setup checks](AI_USAGE.md#verify-agent-setup). Start a new session where the agent can discover the project instructions and the Skill.
+The instructions above are enough to ask the agent to use replai. For a reusable Skill, copy the [replai Skill](AI_USAGE.md#reusable-agent-skill) into your repository and follow the [agent setup checks](AI_USAGE.md#verify-agent-setup).
 
 | Agent | Project instructions | Project Skill |
 | --- | --- | --- |
-| Codex | `AGENTS.md` | `.agents/skills/replai/SKILL.md`. Select `$replai` in the CLI or IDE. [Instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Skills](https://learn.chatgpt.com/docs/build-skills) |
-| Claude Code | `CLAUDE.md`. Add `@AGENTS.md` to include a shared instruction file. | `.claude/skills/replai/SKILL.md`. Invoke it with `/replai`. [Instructions](https://code.claude.com/docs/en/memory) · [Skills](https://code.claude.com/docs/en/skills) |
-| GitHub Copilot | `.github/copilot-instructions.md` | `.github/skills/replai/SKILL.md`. Ask for the replai Skill in a client that supports Skills. [Instruction support](https://docs.github.com/en/copilot/reference/custom-instructions-support) · [Skills](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills) |
+| Codex | `AGENTS.md` | `.agents/skills/replai/SKILL.md`. Select `$replai` in Codex CLI or the IDE extension. [Instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Skills](https://learn.chatgpt.com/docs/build-skills) |
+| Claude Code | `CLAUDE.md`. To reuse an existing `AGENTS.md`, add `@AGENTS.md` to `CLAUDE.md`. | `.claude/skills/replai/SKILL.md`. Invoke it with `/replai`. [Instructions](https://code.claude.com/docs/en/memory) · [Skills](https://code.claude.com/docs/en/skills) |
+| GitHub Copilot | `.github/copilot-instructions.md` | `.github/skills/replai/SKILL.md`. In Copilot CLI, mention `/replai` in your prompt. [Instruction support](https://docs.github.com/en/copilot/reference/custom-instructions-support) · [Copilot CLI Skills](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills) |
 
 For repository development guidelines, see [ai-instructions.md](ai-instructions.md).
