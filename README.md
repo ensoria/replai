@@ -18,17 +18,19 @@ To pin the version, install the release tag.
 go install github.com/ensoria/replai@v0.0.5
 ```
 
-Add the installation directory to your shell's `PATH`. Go uses `GOBIN` when set, or the first `GOPATH` entry's `bin` directory otherwise.
+Go installs `replai` in the directory shown by `go env GOBIN`. If that value is empty, Go uses the `bin` directory under the first entry from `go env GOPATH`. With the default Go setup, that directory is `$HOME/go/bin`. [Go installation reference](https://pkg.go.dev/cmd/go#hdr-Compile_and_install_packages_and_dependencies)
+
+Add the installation directory to your shell's `PATH` only if it is missing. The command below adds the default directory.
 
 ```sh
-replai_bin="$(go env GOBIN)"
-if [ -z "$replai_bin" ]; then
-  replai_gopath="$(go env GOPATH)"
-  replai_bin="${replai_gopath%%:*}/bin"
-fi
-export PATH="$replai_bin:$PATH"
+export PATH="$HOME/go/bin:$PATH"
+```
 
+Check the Go version and confirm which `replai` your shell finds.
+
+```sh
 go version
+command -v replai
 replai version
 ```
 
