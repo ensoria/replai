@@ -50,6 +50,25 @@ var _ = Describe("describeCommand (helpjson.go)", func() {
 		}
 	})
 
+	DescribeTable("lists --file and -f in JSON help for evaluation commands",
+		func(command *cobra.Command) {
+			var buf bytes.Buffer
+			oldOut := command.OutOrStdout()
+			command.SetOut(&buf)
+			defer command.SetOut(oldOut)
+
+			command.HelpFunc()(command, nil)
+			var decoded helpOut
+			Expect(json.Unmarshal(buf.Bytes(), &decoded)).To(Succeed())
+			Expect(decoded.Command).NotTo(BeNil())
+			Expect(decoded.Command.Flags).To(ContainElement(
+				And(HaveField("Name", "file"), HaveField("Shorthand", "f")),
+			))
+		},
+		Entry("eval", evalCmd),
+		Entry("session eval", sessionEvalCmd),
+	)
+
 	It("excludes cobra's auto-generated help and completion commands", func() {
 		root := describeCommand(rootCmd)
 		for _, sub := range root.Subcommands {

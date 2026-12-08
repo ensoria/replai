@@ -13,39 +13,71 @@ import (
 	"github.com/ensoria/replai/internal/engine"
 )
 
-var _ = Describe("resolveInput (eval.go)", func() {
-	BeforeEach(func() {
-		flagEvalFile = ""
-		exitCode = engine.ExitOK
-	})
+var _ = Describe("CLI evaluation input", Ordered, ContinueOnFailure, func() {
+	const (
+		snippet     = "n := 40\nn + 2\n"
+		snippetFile = "snippet with spaces.txt"
+		missingFile = "missing snippet.txt"
+	)
+	var binary, root string
 
-	It("returns the positional argument", func() {
-		input, ok := resolveInput(evalCmd, []string{"1 + 2"})
-		Expect(ok).To(BeTrue())
-		Expect(input).To(Equal("1 + 2"))
-	})
+	BeforeAll(func(ctx SpecContext) {
+		binary = buildCLITestBinary(ctx)
+	}, NodeTimeout(sessionTestTimeout))
 
-	It("reads from a file with -f", func() {
-		path := filepath.Join(GinkgoT().TempDir(), "snippet.go.txt")
-		Expect(os.WriteFile(path, []byte("x := 1"), 0o644)).To(Succeed())
-		flagEvalFile = path
-		input, ok := resolveInput(evalCmd, nil)
-		Expect(ok).To(BeTrue())
-		Expect(input).To(Equal("x := 1"))
-	})
+	run := func(ctx SpecContext, stdin string, exit int, args ...string) *cliTestResponse {
+		GinkgoHelper()
+		command := exec.CommandContext(ctx, binary, args...)
+		command.Dir = root
+		command.Env = append(command.Environ(), "GOWORK=off", "GOPROXY=off")
+		command.Stdin = strings.NewReader(stdin)
+		return waitCLI(ctx, startCLITestCommand(command), exit)
+	}
 
-	It("fails with exit code 2 when no code is given", func() {
-		_, ok := resolveInput(evalCmd, nil)
-		Expect(ok).To(BeFalse())
-		Expect(exitCode).To(Equal(engine.ExitUsage))
-	})
+	DescribeTableSubtree("using an evaluation command", func(inSession bool) {
+		var args []string
+		BeforeEach(func(ctx SpecContext) {
+			root = GinkgoT().TempDir()
+			writeWorkspaceFixture(filepath.Join(root, "go.mod"), "module example.com/eval-input\n\ngo 1.26.4\n")
+			writeWorkspaceFixture(filepath.Join(root, snippetFile), snippet)
+			args = []string{"eval"}
+			if inSession {
+				started := run(ctx, "", engine.ExitOK, "session", "start")
+				Expect(started.SessionID).NotTo(BeEmpty())
+				args = []string{"session", "eval", started.SessionID}
+			}
+		}, NodeTimeout(sessionTestTimeout))
 
-	It("fails with exit code 2 for an unreadable file", func() {
-		flagEvalFile = "/nonexistent/snippet"
-		_, ok := resolveInput(evalCmd, nil)
-		Expect(ok).To(BeFalse())
-		Expect(exitCode).To(Equal(engine.ExitUsage))
-	})
+		DescribeTable("evaluates the same multiline snippet",
+			func(ctx SpecContext, inputArgs []string, stdin string) {
+				out := run(ctx, stdin, engine.ExitOK, append(args, inputArgs...)...)
+				Expect(out.Value).NotTo(BeNil(), string(out.Body))
+				Expect(out.Value.JSON).To(MatchJSON("42"))
+			},
+			Entry("from the code argument", []string{snippet}, ""),
+			Entry("from stdin", []string{"-"}, snippet),
+			Entry("from a file using --file", []string{"--file", snippetFile}, ""),
+			Entry("from a file using -f", []string{"-f", snippetFile}, ""),
+		)
+
+		DescribeTable("rejects invalid input with a single JSON usage error",
+			func(ctx SpecContext, inputArgs []string, message string) {
+				out := run(ctx, snippet, engine.ExitUsage, append(args, inputArgs...)...)
+				Expect(out.Error).NotTo(BeNil(), string(out.Body))
+				Expect(out.Error.Message).To(ContainSubstring(message))
+				if inSession {
+					log := run(ctx, "", engine.ExitOK, "session", "log", args[2])
+					Expect(log.Log).To(BeEmpty())
+				}
+			},
+			Entry("without an input source even if stdin has data", []string{}, "no code given"),
+			Entry("with too many positional arguments", []string{"1", "2"}, "arg(s)"),
+			Entry("with both a file and a code argument", []string{"--file", snippetFile, snippet}, "one input source"),
+			Entry("with both a file and stdin", []string{"-f", snippetFile, "-"}, "one input source"),
+			Entry("with an empty file name", []string{"--file="}, "non-empty path"),
+			Entry("with an unreadable file", []string{"-f", missingFile}, missingFile),
+		)
+	}, Entry("eval", false), Entry("session eval", true))
 })
 
 var _ = Describe("Positions in CLI diagnostics", Ordered, ContinueOnFailure, func() {

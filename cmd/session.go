@@ -145,7 +145,7 @@ type sessionEndOut struct {
 }
 
 func init() {
-	addOutputLimit(sessionEvalCmd)
+	addEvaluationFlags(sessionEvalCmd)
 	addOutputLimit(sessionVarsCmd)
 	sessionCmd.AddCommand(sessionStartCmd, sessionEvalCmd, sessionVarsCmd, sessionLogCmd, sessionEndCmd)
 }
