@@ -183,14 +183,12 @@ func replaiCleanStack(stack string, lineMap []replaiLineRange, genFile string) [
 
 // replaiSplitLoc splits "/path/file.go:42 +0x1d" into path and line.
 func replaiSplitLoc(loc string) (string, int) {
-	if sp := strings.IndexByte(loc, ' '); sp >= 0 {
-		loc = loc[:sp]
-	}
 	colon := strings.LastIndexByte(loc, ':')
 	if colon < 0 {
 		return loc, 0
 	}
-	n, err := strconv.Atoi(loc[colon+1:])
+	line, _, _ := strings.Cut(loc[colon+1:], " ")
+	n, err := strconv.Atoi(line)
 	if err != nil {
 		return loc, 0
 	}

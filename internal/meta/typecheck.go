@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"fmt"
 	"go/ast"
 	"go/types"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/ensoria/replai/internal/codegen"
 	"github.com/ensoria/replai/internal/envelope"
+	"github.com/ensoria/replai/internal/errmap"
 	"github.com/ensoria/replai/internal/parse"
 	"github.com/ensoria/replai/internal/project"
 	"github.com/ensoria/replai/internal/session"
@@ -26,7 +28,7 @@ type typeOut struct {
 // runType reports the static type of an expression in the session context
 // without executing anything: the usual runner package is generated, then
 // type-checked in-process via go/packages.
-func runType(p *project.Project, st *session.State, arg string) ([]byte, int) {
+func runType(p *project.Project, st *session.State, arg string, start *parse.Position) ([]byte, int) {
 	if arg == "" {
 		return errOutput(envelope.KindInternal, "usage: :type <expr>", "", exitUsage)
 	}
@@ -36,11 +38,16 @@ func runType(p *project.Project, st *session.State, arg string) ([]byte, int) {
 	}
 	sn, err := parse.Classify(arg, vars)
 	if err != nil {
-		return errOutput(envelope.KindCompile, err.Error(), "", exitError)
+		return typeParseError(err, start)
 	}
 	if sn.Kind != parse.KindExpr {
 		return errOutput(envelope.KindInternal, "argument of :type must be a single expression",
 			"statements and declarations have no type; evaluate them instead", exitUsage)
+	}
+
+	sn.SourcePosition = sn.SourcePosition.Rebase(start)
+	for _, imported := range sn.Imports {
+		imported.Position = imported.Position.Rebase(start)
 	}
 
 	runDir, err := p.NewRunDir()
@@ -51,16 +58,22 @@ func runType(p *project.Project, st *session.State, arg string) ([]byte, int) {
 
 	res, err := codegen.Generate(p, st, sn, runDir)
 	if err != nil {
+		if res != nil {
+			diagnostics := errmap.MapBuildErrors(err.Error(), res.MainPath, res.LineMap)
+			if diagnostic := errmap.Primary(diagnostics); diagnostic != nil {
+				return typeBuildError(diagnostic)
+			}
+		}
 		return errOutput(envelope.KindCompile, err.Error(), "", exitError)
 	}
 	pkg, errData, exit := load(p, res.Dir)
+	if diagnostic := snippetTypeError(pkg, res); diagnostic != nil {
+		return typeBuildError(diagnostic)
+	}
 	if errData != nil {
 		return errData, exit
 	}
 
-	if msg := snippetTypeError(pkg, res); msg != "" {
-		return errOutput(envelope.KindCompile, msg, "", exitError)
-	}
 	typ := captureArgType(pkg)
 	if typ == "" {
 		return errOutput(envelope.KindInternal, "could not determine the expression type", "", exitError)
@@ -68,17 +81,49 @@ func runType(p *project.Project, st *session.State, arg string) ([]byte, int) {
 	return marshal(&typeOut{OK: true, Expr: sn.Source, Type: typ}, exitOK)
 }
 
-// snippetTypeError surfaces type errors located in the generated main file.
-func snippetTypeError(pkg *packages.Package, res *codegen.Result) string {
-	for _, e := range pkg.Errors {
-		if e.Kind != packages.TypeError && e.Kind != packages.ParseError {
-			continue
-		}
-		if strings.Contains(e.Pos, res.MainPath) || strings.Contains(e.Pos, "main.go") {
-			return e.Msg
+func typeParseError(err error, start *parse.Position) ([]byte, int) {
+	if parsed, ok := err.(*parse.Error); ok {
+		pos := (&parse.Position{Line: parsed.Line, Column: parsed.Column}).Rebase(start)
+		return marshalDiagnostic(&envelope.Error{
+			Kind: envelope.KindCompile, Message: parsed.Msg,
+			Position: &envelope.Position{Line: pos.Line, Column: pos.Column},
+		}, exitError)
+	}
+	return errOutput(envelope.KindCompile, err.Error(), "", exitError)
+}
+
+func typeBuildError(diagnostic *errmap.BuildErr) ([]byte, int) {
+	message := diagnostic.Msg
+	if diagnostic.Origin == errmap.OriginEntry {
+		message = fmt.Sprintf("in session entry %d: %s", diagnostic.Entry, message)
+	}
+	return marshalDiagnostic(&envelope.Error{
+		Kind: envelope.KindCompile, Message: message, Position: diagnostic.Position(),
+	}, exitError)
+}
+
+// snippetTypeError handles both structured type errors and compiler
+// diagnostics carried in a package-loading error.
+func snippetTypeError(pkg *packages.Package, res *codegen.Result) *errmap.BuildErr {
+	if pkg == nil {
+		return nil
+	}
+	var diagnostics []*errmap.BuildErr
+	for _, diagnostic := range pkg.Errors {
+		switch diagnostic.Kind {
+		case packages.TypeError, packages.ParseError:
+			if mapped := errmap.MapDiagnostic(diagnostic.Pos, diagnostic.Msg, res.MainPath, res.LineMap); mapped != nil {
+				diagnostics = append(diagnostics, mapped)
+			}
+		case packages.ListError:
+			for _, mapped := range errmap.MapBuildErrors(diagnostic.Msg, res.MainPath, res.LineMap) {
+				if mapped.Origin != errmap.OriginHarness {
+					diagnostics = append(diagnostics, mapped)
+				}
+			}
 		}
 	}
-	return ""
+	return errmap.Primary(diagnostics)
 }
 
 // captureArgType finds the replaiCapture call and reports the type of its

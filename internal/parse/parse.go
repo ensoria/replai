@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
-	"go/scanner"
 	"go/token"
 	"sort"
 	"strconv"
@@ -17,10 +16,6 @@ const (
 	filePrefix = "package replai\n"
 	stmtPrefix = "package replai\nfunc replaiTmp() {\n"
 	stmtSuffix = "\n}"
-
-	// Line offsets introduced by the synthetic wrappers above.
-	filePrefixLines = 1
-	stmtPrefixLines = 2
 )
 
 // Kind classifies a snippet.
@@ -55,23 +50,24 @@ func (k Kind) String() string {
 type Import struct {
 	Alias string `json:"alias,omitempty"`
 	Path  string `json:"path"`
+
+	// Position locates the start of the import specification in the current input.
+	Position *Position `json:"-"`
 }
 
 // Snippet is the classification result for one piece of input.
 type Snippet struct {
-	Kind      Kind
-	Source    string    // body source after leading imports are stripped and := rewrites applied
-	Imports   []*Import // imports declared by the snippet
-	Defined   []string  // variables defined or updated by statement code
-	DeclNames []string  // names declared at file level (funcs, types, vars, consts)
-	Meta      string    // raw meta command including the leading colon
+	Kind           Kind
+	Source         string // body source after leading imports are stripped and := rewrites applied
+	SourcePosition *Position
+	Imports        []*Import // imports declared by the snippet
+	Defined        []string  // variables defined or updated by statement code
+	DeclNames      []string  // names declared at file level (funcs, types, vars, consts)
+	Meta           string    // raw meta command including the leading colon
 
-	// TailExpr is a trailing expression statement split off from statement
-	// code so its value can be captured (REPL semantics: the last expression
-	// of a block is the result). TailLine is its 1-based starting line within
-	// the original statement source.
-	TailExpr string
-	TailLine int
+	// TailExpr is a trailing expression split from a statement block.
+	TailExpr     string
+	TailPosition *Position
 }
 
 // Error is a parse failure with a position in the original snippet.
@@ -84,6 +80,10 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%d:%d: %s", e.Line, e.Column, e.Msg)
 }
 
+func (e *Error) laterThan(other *Error) bool {
+	return e.Line > other.Line || (e.Line == other.Line && e.Column > other.Column)
+}
+
 // Classify determines how a snippet must be evaluated. sessionVars holds the
 // variables already defined by the session and drives the := redefinition
 // rewrite.
@@ -93,11 +93,15 @@ func Classify(src string, sessionVars map[string]bool) (*Snippet, error) {
 		return nil, &Error{Line: 1, Column: 1, Msg: "empty input"}
 	}
 	if strings.HasPrefix(trimmed, metaPrefix) {
-		return &Snippet{Kind: KindMeta, Meta: trimmed}, nil
+		return &Snippet{Kind: KindMeta, Meta: src}, nil
 	}
 
-	imports, rest := splitLeadingImports(src)
-	if strings.TrimSpace(rest) == "" {
+	imports, body, err := splitLeadingImports(src)
+	if err != nil {
+		return nil, err
+	}
+	text, pos := body.trim(body.text(), 0)
+	if text == "" {
 		if len(imports) == 0 {
 			return nil, &Error{Line: 1, Column: 1, Msg: "empty input"}
 		}
@@ -108,30 +112,29 @@ func Classify(src string, sessionVars map[string]bool) (*Snippet, error) {
 	// hoisted to the top level of the generated program; var/const-only
 	// snippets fall through to statement handling so they may reference
 	// session variables.
-	if sn, ok := classifyDecls(rest, imports); ok {
-		return sn, nil
+	decls, declError := classifyDecls(body, imports)
+	if decls != nil {
+		return decls, nil
 	}
-	if expr := strings.TrimSpace(rest); isExpression(expr) {
-		return &Snippet{Kind: KindExpr, Source: expr, Imports: imports}, nil
+	if isExpression(text) {
+		return &Snippet{Kind: KindExpr, Source: text, SourcePosition: pos, Imports: imports}, nil
 	}
-	return classifyStmts(rest, imports, sessionVars)
+	stmts, err := classifyStmts(body, imports, sessionVars, true)
+	if stmtError, ok := err.(*Error); ok && declError != nil && declError.laterThan(stmtError) {
+		// The declaration parser got farther into the user input.
+		return nil, declError
+	}
+	return stmts, err
 }
 
-// AsStmts forcibly classifies a snippet as statements without splitting a
-// trailing expression; used when an expression-wrapped build fails because
-// the call has no value.
+// AsStmts forces statement classification and retains the input layout,
+// including any expression at the end of the block.
 func AsStmts(src string, sessionVars map[string]bool) (*Snippet, error) {
-	imports, rest := splitLeadingImports(src)
-	sn, err := classifyStmts(rest, imports, sessionVars)
+	imports, body, err := splitLeadingImports(src)
 	if err != nil {
 		return nil, err
 	}
-	if sn.TailExpr != "" {
-		sn.Source = strings.TrimSpace(sn.Source + "\n" + sn.TailExpr)
-		sn.TailExpr = ""
-		sn.TailLine = 0
-	}
-	return sn, nil
+	return classifyStmts(body, imports, sessionVars, false)
 }
 
 func isExpression(src string) bool {
@@ -147,46 +150,51 @@ func isExpression(src string) bool {
 
 // splitLeadingImports extracts import declarations from the start of the
 // snippet and returns them together with the remaining source.
-func splitLeadingImports(src string) ([]*Import, string) {
+func splitLeadingImports(src string) ([]*Import, *sourceBody, error) {
+	body := &sourceBody{input: src}
 	fset := token.NewFileSet()
-	file, _ := parser.ParseFile(fset, "snippet.go", filePrefix+src, parser.ImportsOnly)
-	if file == nil || len(file.Imports) == 0 {
-		return nil, src
+	file, err := parser.ParseFile(fset, "snippet.go", filePrefix+src, parser.ImportsOnly)
+	if err != nil {
+		return nil, nil, body.parseError(err, len(filePrefix))
 	}
+	if len(file.Imports) == 0 {
+		return nil, body, nil
+	}
+
 	var imports []*Import
 	end := 0
+	tokenFile := fset.File(file.Pos())
 	for _, decl := range file.Decls {
 		gd, ok := decl.(*ast.GenDecl)
 		if !ok || gd.Tok != token.IMPORT {
 			continue
 		}
-		declEnd := fset.File(file.Pos()).Offset(gd.End()) - len(filePrefix)
-		if declEnd > end {
-			end = declEnd
-		}
+		end = max(end, tokenFile.Offset(gd.End())-len(filePrefix))
 	}
 	for _, spec := range file.Imports {
 		path, err := strconv.Unquote(spec.Path.Value)
 		if err != nil {
 			continue
 		}
-		imp := &Import{Path: path}
+		pathOffset := tokenFile.Offset(spec.Pos()) - len(filePrefix)
+		imp := &Import{Path: path, Position: PositionAt(src, pathOffset)}
 		if spec.Name != nil {
 			imp.Alias = spec.Name.Name
 		}
 		imports = append(imports, imp)
 	}
-	if end <= 0 || end > len(src) {
-		return imports, src
+	if end > 0 && end <= len(src) {
+		body.offset = end
 	}
-	return imports, src[end:]
+	return imports, body, nil
 }
 
-func classifyDecls(src string, imports []*Import) (*Snippet, bool) {
+func classifyDecls(body *sourceBody, imports []*Import) (*Snippet, *Error) {
+	src := body.text()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "snippet.go", filePrefix+src, 0)
 	if err != nil {
-		return nil, false
+		return nil, body.parseError(err, len(filePrefix))
 	}
 	hoistable := false
 	var names []string
@@ -216,23 +224,25 @@ func classifyDecls(src string, imports []*Import) (*Snippet, bool) {
 				}
 			}
 		default:
-			return nil, false
+			return nil, nil
 		}
 	}
 	// var/const-only snippets are evaluated as statements so they can use
 	// session variables; only funcs and types require top-level hoisting.
 	if !hoistable {
-		return nil, false
+		return nil, nil
 	}
-	return &Snippet{Kind: KindDecls, Source: strings.TrimSpace(src), Imports: imports, DeclNames: names}, true
+	text, pos := body.trim(src, 0)
+	return &Snippet{Kind: KindDecls, Source: text, SourcePosition: pos, Imports: imports, DeclNames: names}, nil
 }
 
-func classifyStmts(src string, imports []*Import, sessionVars map[string]bool) (*Snippet, error) {
+func classifyStmts(body *sourceBody, imports []*Import, sessionVars map[string]bool, splitTail bool) (*Snippet, error) {
+	src := body.text()
 	fset := token.NewFileSet()
 	wrapped := stmtPrefix + src + stmtSuffix
 	file, err := parser.ParseFile(fset, "snippet.go", wrapped, 0)
 	if err != nil {
-		return nil, asParseError(err, stmtPrefixLines)
+		return nil, body.parseError(err, len(stmtPrefix))
 	}
 	fn, ok := file.Decls[len(file.Decls)-1].(*ast.FuncDecl)
 	if !ok || fn.Body == nil {
@@ -305,25 +315,24 @@ func classifyStmts(src string, imports []*Import, sessionVars map[string]bool) (
 	}
 
 	rewritten := applyRewrites(src, rewrites)
-	sn := &Snippet{
-		Kind:    KindStmts,
-		Source:  strings.TrimSpace(rewritten),
-		Imports: imports,
-		Defined: defined,
-	}
+	text, pos := body.trim(rewritten, 0)
+	sn := &Snippet{Kind: KindStmts, Source: text, SourcePosition: pos, Imports: imports, Defined: defined}
 	if len(fn.Body.List) == 0 {
-		return nil, &Error{Line: 1, Column: 1, Msg: "empty input"}
+		return nil, &Error{Line: pos.Line, Column: pos.Column, Msg: "empty input"}
+	}
+	if !splitTail || len(fn.Body.List) == 1 {
+		return sn, nil
 	}
 
-	// REPL semantics: a trailing expression statement is split off so its
-	// value becomes the evaluation result instead of a compile error.
-	if last, ok := fn.Body.List[len(fn.Body.List)-1].(*ast.ExprStmt); ok && len(fn.Body.List) > 1 {
-		start := offsetOf(last.Pos())
-		if start > 0 && start < len(rewritten) {
-			sn.Source = strings.TrimSpace(rewritten[:start])
-			sn.TailExpr = strings.TrimSpace(rewritten[start:])
-			sn.TailLine = 1 + strings.Count(src[:start], "\n")
-		}
+	// A trailing expression is evaluated separately as the result of the block.
+	last, ok := fn.Body.List[len(fn.Body.List)-1].(*ast.ExprStmt)
+	if !ok {
+		return sn, nil
+	}
+	start := offsetOf(last.Pos())
+	if start > 0 && start < len(rewritten) {
+		sn.Source, sn.SourcePosition = body.trim(rewritten[:start], 0)
+		sn.TailExpr, sn.TailPosition = body.trim(rewritten[start:], start)
 	}
 	return sn, nil
 }
@@ -343,16 +352,4 @@ func applyRewrites(src string, offsets []int) string {
 		}
 	}
 	return string(b)
-}
-
-func asParseError(err error, lineOffset int) error {
-	if list, ok := err.(scanner.ErrorList); ok && len(list) > 0 {
-		first := list[0]
-		line := first.Pos.Line - lineOffset
-		if line < 1 {
-			line = 1
-		}
-		return &Error{Line: line, Column: first.Pos.Column, Msg: first.Msg}
-	}
-	return &Error{Line: 1, Column: 1, Msg: err.Error()}
 }

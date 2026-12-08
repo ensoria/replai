@@ -34,11 +34,12 @@ func load(p *project.Project, pattern string) (*packages.Package, []byte, int) {
 	for _, diagnostic := range pkg.Errors {
 		if diagnostic.Kind == packages.ListError {
 			data, exit := errOutput(envelope.KindInternal, diagnostic.Msg, "", exitError)
-			return nil, data, exit
+			return pkg, data, exit
 		}
 	}
 	if pkg.Types == nil {
-		return packageNotFound(p, pattern)
+		_, out, exit := packageNotFound(p, pattern)
+		return pkg, out, exit
 	}
 	return pkg, nil, exitOK
 }

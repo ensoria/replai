@@ -71,6 +71,7 @@ func New(p *project.Project, opts *Options) *Engine {
 
 type evaluationAttempt struct {
 	dir              string
+	input            string
 	workspaceRetried bool
 	voidRetried      bool
 }
@@ -132,7 +133,7 @@ func (e *Engine) Eval(st *session.State, input string) *Outcome {
 	}
 	defer os.RemoveAll(runDir)
 
-	env, exit := e.evalSnippet(st, sn, &evaluationAttempt{dir: runDir})
+	env, exit := e.evalSnippet(st, sn, &evaluationAttempt{dir: runDir, input: input})
 	if exit == ExitOK && st != nil {
 		persist(st, sn, env)
 		// Resolved auto-imports become session imports so replays and later
@@ -219,11 +220,10 @@ func (attempt *evaluationAttempt) retryAsStatements(st *session.State, sn *parse
 		return nil
 	}
 
-	statements, err := parse.AsStmts(fullSource(sn), sessionVars(st))
+	statements, err := parse.AsStmts(attempt.input, sessionVars(st))
 	if err != nil {
 		return nil
 	}
-	statements.Imports = sn.Imports
 	attempt.voidRetried = true
 	return statements
 }
@@ -277,10 +277,8 @@ func (e *Engine) buildFailure(st *session.State, sn *parse.Snippet, res *codegen
 	}
 
 	env := envelope.NewError(envelope.KindCompile, primary.Msg)
-	switch primary.Origin {
-	case errmap.OriginSnippet:
-		env.Error.Position = &envelope.Position{Line: primary.Line, Column: primary.Column}
-	case errmap.OriginEntry:
+	env.Error.Position = primary.Position()
+	if primary.Origin == errmap.OriginEntry {
 		env.Error.Message = fmt.Sprintf("in session entry %d (%s): %s",
 			primary.Entry, entrySummary(st, primary.Entry), primary.Msg)
 		env.Error.Suggestion = "a prior session entry no longer compiles; fix it by redefining, or use :reset to clear the session"
@@ -374,15 +372,6 @@ func (e *Engine) assemble(sn *parse.Snippet, res *codegen.Result, run *runner.Re
 	return env, ExitOK
 }
 
-// fullSource reassembles the snippet source including a split-off tail
-// expression.
-func fullSource(sn *parse.Snippet) string {
-	if sn.TailExpr == "" {
-		return sn.Source
-	}
-	return sn.Source + "\n" + sn.TailExpr
-}
-
 // persist appends the evaluated snippet to the session so later evals replay
 // it. Every successful snippet is kept (including expressions, replayed via
 // replaiDiscard) so heap mutations remain visible to subsequent evals.
@@ -391,7 +380,7 @@ func persist(st *session.State, sn *parse.Snippet, env *envelope.Envelope) {
 	if sn.Kind == parse.KindImportOnly {
 		return
 	}
-	entry := &session.Entry{Kind: sn.Kind.String(), Source: sn.Source, DeclNames: sn.DeclNames}
+	entry := &session.Entry{Kind: sn.Kind.String(), Source: sn.Source, Position: sn.SourcePosition, DeclNames: sn.DeclNames}
 	if len(sn.Defined) > 0 {
 		entry.Defined = map[string]string{}
 		typeOf := map[string]string{}
@@ -405,6 +394,6 @@ func persist(st *session.State, sn *parse.Snippet, env *envelope.Envelope) {
 	st.Entries = append(st.Entries, entry)
 	// A split-off tail expression is replayed separately for its side effects.
 	if sn.TailExpr != "" {
-		st.Entries = append(st.Entries, &session.Entry{Kind: parse.KindExpr.String(), Source: sn.TailExpr})
+		st.Entries = append(st.Entries, &session.Entry{Kind: parse.KindExpr.String(), Source: sn.TailExpr, Position: sn.TailPosition})
 	}
 }

@@ -39,6 +39,11 @@ type cliTestResponse struct {
 		Kind       string `json:"kind"`
 		Message    string `json:"message"`
 		Suggestion string `json:"suggestion"`
+		Position   *struct {
+			Line   int `json:"line"`
+			Column int `json:"column"`
+		} `json:"position"`
+		Stack []string `json:"stack"`
 	} `json:"error"`
 	Vars []struct {
 		Name string `json:"name"`
