@@ -10,7 +10,7 @@ import (
 	"github.com/ensoria/replai/internal/parse"
 )
 
-// Error kinds per spec §4.2.
+// Error kinds used in evaluation diagnostics.
 const (
 	KindCompile  = "compile"
 	KindRuntime  = "runtime"
@@ -45,8 +45,8 @@ const (
 	compactMessageBytes = 64
 )
 
-// Envelope is the single JSON object replai prints for every evaluation.
-// Struct field order fixes the JSON key order per spec §7.
+// Envelope is the JSON object replai prints for evaluated Go code.
+// JSON keys follow the declaration order of the fields.
 type Envelope struct {
 	OK              bool                  `json:"ok"`
 	Error           *Error                `json:"error,omitempty"`

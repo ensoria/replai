@@ -29,7 +29,7 @@ type ReplaiValue struct {
 	Err  *ReplaiErrValue `json:"err,omitempty"`
 }
 
-// ReplaiErrValue is a trailing `error` return value, split out per spec §4.1.
+// ReplaiErrValue describes a trailing error separately from the other return values.
 type ReplaiErrValue struct {
 	Nil     bool   `json:"nil"`
 	Message string `json:"message,omitempty"`

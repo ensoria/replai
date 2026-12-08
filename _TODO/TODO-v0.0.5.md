@@ -6,7 +6,7 @@ README から replai の用途、インストール方法、Go の対応条件�
 
 ## ドキュメント構成の確認
 
-[README.md](../README.md) は冒頭から AI エージェント向けで、インストール手順と Go の対応条件がない。[SPECIFICATIONS.md](../SPECIFICATIONS.md) は多くの内容が README と重複し、削除済みの `replai repl` や、直接インポートを検査する `--restrict` の範囲を超えた説明も残っている。[ai-instructions.md](../ai-instructions.md) はこのリポジトリの開発規約で、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` が同ファイルを参照している。
+調査時点の [README.md](../README.md) にはインストール手順と Go の対応条件がなかった。旧 `SPECIFICATIONS.md` は多くの内容が README と重複し、削除済みの `replai repl` や、直接インポートを検査する `--restrict` の範囲を超えた説明も残っていた。[ai-instructions.md](../ai-instructions.md) はこのリポジトリの開発規約で、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` が同ファイルを参照している。
 
 | 項目 | v0.0.5 の配置 |
 | --- | --- |
@@ -121,12 +121,12 @@ README から replai の用途、インストール方法、Go の対応条件�
 
 対象は `README.md`、新規 `AI_USAGE.md`、`SPECIFICATIONS.md` と、同文書の節番号を参照するコードコメント。
 
-- [ ] README に replai の概要、`go install github.com/ensoria/replai@latest` とバージョン固定の例、`GOBIN` または既定の `GOPATH/bin` への PATH 設定、Go 対応条件、`replai version`、Go モジュール内での `replai eval '1 + 2'`、AI ガイドへのリンクを置く。
-- [ ] README のインストールと動作例の後に、下記の `Use replai with a coding agent` を追加する。AI ガイドの導入節から、再利用できる `SKILL.md` の全文とエージェント別の動作確認手順を参照できるようにする。
-- [ ] AI ガイドに起点となる手順、CLI/メタコマンド一覧、フラグ既定値、コマンド別の JSON と終了コード、エラーからの復旧を記載する。JSON の対象を `eval`、`session start|eval|vars|log|end`、`version`、CLI ヘルプとエラーとし、シェルの `completion` は生成スクリプトの出力として記載する。時刻・評価時間などは実行ごとに変わる値として扱う。
-- [ ] 入力元の選び方、通常の値と戻り値の `error`、stdout/stderr、サイズによる省略を説明する。セッションでは過去入力の再実行とその副作用、状態と履歴の確定、`session log` が戻す内容と保存先を記載する。ワークスペースの優先順位、兄弟モジュールの初回の明示インポート、モジュールと internal パッケージの解決範囲に実行例を付ける。セッション保存に失敗した場合でも、実行済みスニペットの外部副作用は発生し得ることを説明する。
-- [ ] `--timeout` の評価実行と別枠のビルド時間、`--max-mem` の `GOMEMLIMIT`、`--restrict` の静的な直接インポート検査をガイドに記載する。ワークスペースの保存先、評価時の作業ディレクトリ、ローカルで信頼できるコードを扱う前提も記載する。
-- [ ] `SPECIFICATIONS.md` の必要な記述を移管し、コード内の `spec §...` などの参照を自己完結した英語コメントに更新してから、旧文書を削除する。開発規約の参照先は `ai-instructions.md` を使う。
+- [x] README に replai の概要、`go install github.com/ensoria/replai@latest` とバージョン固定の例、`GOBIN` または既定の `GOPATH/bin` への PATH 設定、Go 対応条件、`replai version`、Go モジュール内での `replai eval '1 + 2'`、AI ガイドへのリンクを置く。
+- [x] README のインストールと動作例の後に、下記の `Use replai with a coding agent` を追加する。AI ガイドの導入節から、再利用できる `SKILL.md` の全文とエージェント別の動作確認手順を参照できるようにする。
+- [x] AI ガイドに起点となる手順、CLI/メタコマンド一覧、フラグ既定値、コマンド別の JSON と終了コード、エラーからの復旧を記載する。JSON の対象を `eval`、`session start|eval|vars|log|end`、`version`、CLI ヘルプとエラーとし、シェルの `completion` は生成スクリプトの出力として記載する。時刻・評価時間などは実行ごとに変わる値として扱う。
+- [x] 入力元の選び方、通常の値と戻り値の `error`、stdout/stderr、サイズによる省略を説明する。セッションでは過去入力の再実行とその副作用、状態と履歴の確定、`session log` が戻す内容と保存先を記載する。ワークスペースの優先順位、兄弟モジュールの初回の明示インポート、モジュールと internal パッケージの解決範囲に実行例を付ける。セッション保存に失敗した場合でも、実行済みスニペットの外部副作用は発生し得ることを説明する。
+- [x] `--timeout` の評価実行と別枠のビルド時間、`--max-mem` の `GOMEMLIMIT`、`--restrict` の静的な直接インポート検査をガイドに記載する。ワークスペースの保存先、評価時の作業ディレクトリ、ローカルで信頼できるコードを扱う前提も記載する。
+- [x] `SPECIFICATIONS.md` の必要な記述を移管し、コード内の `spec §...` などの参照を自己完結した英語コメントに更新してから、旧文書を削除する。開発規約の参照先は `ai-instructions.md` を使う。
 
 #### README の追加節 `Use replai with a coding agent`
 
@@ -150,6 +150,13 @@ README から replai の用途、インストール方法、Go の対応条件�
 | GitHub Copilot | `.github/copilot-instructions.md`。サポート状況は利用するクライアントと機能に合わせて確認する。[GitHub Copilot の指示ファイル対応表](https://docs.github.com/en/copilot/reference/custom-instructions-support) | `.github/skills/replai/SKILL.md`。対応する機能で利用し、必要な場面ではプロンプトで Skill を指定する。[GitHub Copilot の Skills](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills) |
 
 README では実行環境、短い指示文、配置先、AI ガイドへのリンクをまとめる。AI ガイドでは、指示が読み込まれたか、Skill が見つかったか、シェルから CLI を実行できたかを順番に確認できるようにする。replai はエージェントが既存のシェル実行機能で呼び出す CLI として案内し、シェルの実行権限は各クライアントの設定に従う。
+
+#### Phase 8 の確認結果
+
+- macOS arm64 で Go 1.26.4 と `GOTOOLCHAIN=local` を使い、ローカルインストールしたバイナリのビルド情報と `replai version` が一致することを確認した。最小モジュールと兄弟モジュールで実行例を動かし、JSON の値、終了コード、相対リンクを照合した。
+- Codex CLI 0.171.0-alpha.13.2 では、プロジェクト指示を読み込み、`$replai` の明示指定で `value.json: 3` を確認した。ツール名を指定せず `fmt.Sprint` のシグネチャを尋ねると、Skill を選択して `:funcs fmt` を実行した。追加で試した `:type fmt.Sprint` はエージェント側の Go ビルドキャッシュで失敗し、同じモジュールの検証用シェルでは成功した。
+- Claude Code 2.1.331 では、プロジェクト指示と `/replai` の明示指定から実行した評価の JSON に `value.json: 3` を確認した。ツール名を指定せず `fmt.Sprint` のシグネチャを尋ねた場合は、replai を選んだが、許可対象外の事前確認コマンドで止まった。
+- GitHub Copilot の実セッションは、この環境に CLI がなく、GitHub Actions 上でも未実施。配置と確認手順は GitHub の公式資料と照合した。
 
 ### 9. リリース文書を作成
 

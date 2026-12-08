@@ -14,7 +14,7 @@ import (
 
 var _ = Describe("Envelope", func() {
 	Describe("Marshal", func() {
-		It("fixes the JSON key order per spec", func() {
+		It("keeps the top-level JSON keys in a stable order", func() {
 			env := envelope.New()
 			env.OK = true
 			env.Value = &evalrt.ReplaiValue{Repr: "42", Type: "int"}

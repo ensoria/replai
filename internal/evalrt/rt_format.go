@@ -19,9 +19,8 @@ var (
 
 const replaiMaxHexBytes = 64
 
-// replaiFormat renders a value as a Go-syntax-like repr per spec §4.3:
-// pointers are dereferenced, cycles cut, and every truncation is marked
-// together with the flag that lifts it.
+// replaiFormat renders values in Go-like syntax. It dereferences pointers and
+// marks cycles, depth limits, and omitted data.
 func replaiFormat(v interface{}) string {
 	if v == nil {
 		return "nil"

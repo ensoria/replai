@@ -98,7 +98,7 @@ var sessionVarsCmd = &cobra.Command{
 
 var sessionLogCmd = &cobra.Command{
 	Use:   "log <session-id>",
-	Short: "Replay the session log (every input with its output envelope)",
+	Short: "Print the committed session history",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		_, p, err := newEngine(cmd)

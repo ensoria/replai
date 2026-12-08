@@ -14,7 +14,7 @@ import (
 	"github.com/ensoria/replai/internal/session"
 )
 
-// Defaults per spec.
+// Defaults for CLI evaluation flags.
 const (
 	defaultTimeout   = 30 * time.Second
 	defaultDepth     = 5
@@ -40,7 +40,7 @@ var exitCode = engine.ExitOK
 
 var rootCmd = &cobra.Command{
 	Use:           "replai",
-	Short:         "AI-agent-optimized Go REPL: evaluates Go code against the current project and prints exactly one JSON object per invocation",
+	Short:         "Evaluate Go snippets and inspect package APIs in the current project",
 	SilenceUsage:  true,
 	SilenceErrors: true,
 }

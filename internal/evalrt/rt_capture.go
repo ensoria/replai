@@ -16,7 +16,7 @@ const replaiMaxJSONBytes = 262144
 //
 // Trailing error heuristic: if the last value implements error it becomes
 // value.err; if it is an untyped nil in a multi-value result it is assumed to
-// be a nil error (the dominant (T, error) Go signature). Documented in README.
+// be a nil error following the common (T, error) convention.
 func replaiCapture(vs ...interface{}) {
 	rc := replaiGlobalCtx
 	if rc == nil || len(vs) == 0 {

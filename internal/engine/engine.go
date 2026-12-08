@@ -21,7 +21,7 @@ import (
 	"github.com/ensoria/replai/internal/suggest"
 )
 
-// Exit codes per spec §4.2.
+// Exit codes distinguish success, evaluation failure, usage error, and timeout.
 const (
 	ExitOK      = 0
 	ExitEval    = 1
@@ -53,8 +53,7 @@ type Options struct {
 	Restrict  bool
 }
 
-// Imports blocked under --restrict. Static and best-effort by design: true
-// sandboxing is out of scope per spec §8.
+// restrictedImports lists blocked paths and subpackage roots for --restrict.
 var restrictedImports = []string{"os", "os/exec", "syscall", "net"}
 
 // Engine evaluates snippets against a project, optionally continuing a
