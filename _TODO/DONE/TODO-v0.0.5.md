@@ -6,7 +6,7 @@ README から replai の用途、インストール方法、Go の対応条件�
 
 ## ドキュメント構成の確認
 
-調査時点の [README.md](../README.md) にはインストール手順と Go の対応条件がなかった。旧 `SPECIFICATIONS.md` は多くの内容が README と重複し、削除済みの `replai repl` や、直接インポートを検査する `--restrict` の範囲を超えた説明も残っていた。[ai-instructions.md](../ai-instructions.md) はこのリポジトリの開発規約で、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` が同ファイルを参照している。
+調査時点の [README.md](../../README.md) にはインストール手順と Go の対応条件がなかった。旧 `SPECIFICATIONS.md` は多くの内容が README と重複し、削除済みの `replai repl` や、直接インポートを検査する `--restrict` の範囲を超えた説明も残っていた。[ai-instructions.md](../../ai-instructions.md) はこのリポジトリの開発規約で、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` が同ファイルを参照している。
 
 | 項目 | v0.0.5 の配置 |
 | --- | --- |
