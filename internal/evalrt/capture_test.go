@@ -1,7 +1,9 @@
 package evalrt
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -75,6 +77,22 @@ var _ = Describe("replaiCapture (rt_capture.go)", func() {
 		Expect(rc.result.Defined).To(HaveLen(1))
 		Expect(rc.result.Defined[0].Name).To(Equal("x"))
 		Expect(rc.result.Defined[0].Type).To(Equal("int"))
+	})
+
+	It("records only size-based JSON omissions in the child result", func() {
+		replaiCapture(strings.Repeat("x", replaiMaxJSONBytes-2), make(chan int))
+		Expect(rc.result.Values[0].JSON).To(HaveLen(replaiMaxJSONBytes))
+		Expect(rc.result.Values[1].JSON).To(BeEmpty())
+		present, err := json.Marshal(rc.result)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(present)).NotTo(ContainSubstring(`"value_json_truncated"`))
+
+		replaiCapture(strings.Repeat("x", replaiMaxJSONBytes-1), 42)
+		Expect(rc.result.Values[2].JSON).To(BeEmpty())
+		Expect(string(rc.result.Values[3].JSON)).To(Equal("42"))
+		omitted, err := json.Marshal(rc.result)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(omitted)).To(ContainSubstring(`"value_json_truncated":true`))
 	})
 
 	It("omits JSON for unmarshalable values", func() {

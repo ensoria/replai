@@ -16,7 +16,7 @@ const replaiMaxJSONBytes = 262144
 //
 // Trailing error heuristic: if the last value implements error it becomes
 // value.err; if it is an untyped nil in a multi-value result it is assumed to
-// be a nil error (the dominant (T, error) Go signature). Documented in README.
+// be a nil error following the common (T, error) convention.
 func replaiCapture(vs ...interface{}) {
 	rc := replaiGlobalCtx
 	if rc == nil || len(vs) == 0 {
@@ -38,11 +38,14 @@ func replaiCapture(vs ...interface{}) {
 	}
 	values := make([]*ReplaiValue, 0, len(vs))
 	for _, v := range vs {
-		values = append(values, &ReplaiValue{
+		value := &ReplaiValue{
 			Repr: replaiFormat(v),
 			Type: replaiFullTypeOf(v),
-			JSON: replaiJSON(v),
-		})
+		}
+		var truncated bool
+		value.JSON, truncated = replaiJSON(v)
+		values = append(values, value)
+		rc.result.ValueJSONTruncated = rc.result.ValueJSONTruncated || truncated
 	}
 	if errVal != nil {
 		if len(values) == 0 {
@@ -66,11 +69,14 @@ func replaiUse(vs ...interface{}) {}
 // and discards the results.
 func replaiDiscard(vs ...interface{}) {}
 
-func replaiJSON(v interface{}) json.RawMessage {
+func replaiJSON(v interface{}) (json.RawMessage, bool) {
 	defer func() { _ = recover() }()
 	data, err := json.Marshal(v)
-	if err != nil || len(data) > replaiMaxJSONBytes {
-		return nil
+	if err != nil {
+		return nil, false
 	}
-	return json.RawMessage(data)
+	if len(data) > replaiMaxJSONBytes {
+		return nil, true
+	}
+	return data, false
 }

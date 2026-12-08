@@ -22,6 +22,7 @@ type State struct {
 type Entry struct {
 	Kind      string            `json:"kind"`                 // expr | stmt | decl
 	Source    string            `json:"source"`               // post-rewrite snippet source
+	Position  *parse.Position   `json:"position,omitempty"`   // origin in the original input
 	Defined   map[string]string `json:"defined,omitempty"`    // var name -> full type
 	DeclNames []string          `json:"decl_names,omitempty"` // hoisted decl names
 }

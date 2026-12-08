@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/ensoria/replai/internal/envelope"
+	"github.com/ensoria/replai/internal/parse"
 	"github.com/ensoria/replai/internal/project"
 	"github.com/ensoria/replai/internal/session"
 )
@@ -31,7 +33,7 @@ const (
 // Run executes a meta command. st may be nil (one-shot mode); :reset mutates
 // st in place and relies on the caller to persist it.
 func Run(p *project.Project, st *session.State, command string) ([]byte, int) {
-	name, arg := splitCommand(command)
+	name, arg, offset := splitCommand(command)
 	switch name {
 	case cmdHelp:
 		return marshal(helpOutput(), exitOK)
@@ -42,7 +44,7 @@ func Run(p *project.Project, st *session.State, command string) ([]byte, int) {
 	case cmdReset:
 		return runReset(st)
 	case cmdType:
-		return runType(p, st, arg)
+		return runType(p, st, arg, parse.PositionAt(command, offset))
 	case cmdDoc:
 		return runDoc(p, arg)
 	case cmdFuncs:
@@ -56,12 +58,16 @@ func Run(p *project.Project, st *session.State, command string) ([]byte, int) {
 	}
 }
 
-func splitCommand(command string) (string, string) {
-	trimmed := strings.TrimSpace(command)
+func splitCommand(command string) (string, string, int) {
+	leadingTrimmed := strings.TrimLeftFunc(command, unicode.IsSpace)
+	trimmed := strings.TrimRightFunc(leadingTrimmed, unicode.IsSpace)
 	if i := strings.IndexAny(trimmed, " \t"); i > 0 {
-		return trimmed[:i], strings.TrimSpace(trimmed[i:])
+		rawArg := trimmed[i:]
+		arg := strings.TrimLeftFunc(rawArg, unicode.IsSpace)
+		offset := len(command) - len(leadingTrimmed) + i + len(rawArg) - len(arg)
+		return trimmed[:i], arg, offset
 	}
-	return trimmed, ""
+	return trimmed, "", 0
 }
 
 func marshal(v interface{}, exit int) ([]byte, int) {
@@ -78,9 +84,11 @@ type metaError struct {
 }
 
 func errOutput(kind, message, suggestion string, exit int) ([]byte, int) {
-	data, _ := json.Marshal(&metaError{OK: false, Error: &envelope.Error{
-		Kind: kind, Message: message, Suggestion: suggestion,
-	}})
+	return marshalDiagnostic(&envelope.Error{Kind: kind, Message: message, Suggestion: suggestion}, exit)
+}
+
+func marshalDiagnostic(diagnostic *envelope.Error, exit int) ([]byte, int) {
+	data, _ := json.Marshal(&metaError{OK: false, Error: diagnostic})
 	return data, exit
 }
 

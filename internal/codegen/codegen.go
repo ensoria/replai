@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/imports"
 
@@ -26,7 +27,8 @@ const (
 	mainPackageClause   = "package main"
 
 	filePerm = 0o644
-	dirPerm  = 0o755
+
+	importIndent = "\t"
 )
 
 // Line-map origin markers; non-negative values are session entry indices.
@@ -39,21 +41,22 @@ const (
 
 // LineRange maps a generated-file line span back to its origin.
 type LineRange struct {
-	Start    int // first generated line (1-based, inclusive)
-	End      int // last generated line (inclusive)
-	Entry    int // session entry index, EntryCurrent, or EntryHarness
-	SrcStart int // snippet line corresponding to Start
+	Start           int // first generated line (1-based, inclusive)
+	End             int // last generated line (inclusive)
+	Entry           int // session entry index, EntryCurrent, or EntryHarness
+	SrcStart        int // snippet line corresponding to Start
+	SrcColumnOffset int // byte-column adjustment on the first generated line
 }
 
 // Result describes the generated runner package.
 type Result struct {
-	Dir          string
-	MainPath     string
-	FilePaths    []string // all files to hand to `go build`, main.go first
-	LineMap      []*LineRange
-	AutoImports  []string          // import paths added by goimports resolution
-	Imports      map[string]string // package name/alias -> import path (final set)
-	FinalImports []*parse.Import   // the import block actually generated
+	Dir           string
+	MainPath      string
+	FilePaths     []string // all files to hand to `go build`, main.go first
+	LineMap       []*LineRange
+	AutoImports   []string          // import paths added by goimports resolution
+	ImportsByName map[string]string // qualifier to import path for diagnostic suggestions
+	FinalImports  []*parse.Import   // the generated import block, including blank imports
 }
 
 // CompileError is a body error surfaced during the goimports pass, already
@@ -64,72 +67,98 @@ type CompileError struct {
 
 func (e *CompileError) Error() string { return e.Msg }
 
-// Generate assembles the runner package for the given session state and
-// current snippet into <project>/.replai/run.
-func Generate(p *project.Project, st *session.State, sn *parse.Snippet) (*Result, error) {
+// Generate assembles the runner package in the current evaluation's directory.
+func Generate(p *project.Project, st *session.State, sn *parse.Snippet, runDir string) (*Result, error) {
 	explicit := mergeImports(st, sn)
+	mainPath := filepath.Join(runDir, mainFileName)
 
-	draft, draftMap := assemble(p, st, sn, explicit)
-	processed, err := processInDir(p.Root, filepath.Join(p.RunDir(), mainFileName), []byte(draft))
+	draft, draftMap := assemble(mainPath, st, sn, explicit)
+	processed, err := processInProject(p, mainPath, []byte(draft))
 	if err != nil {
-		return &Result{MainPath: filepath.Join(p.RunDir(), mainFileName), LineMap: draftMap}, &CompileError{Msg: err.Error()}
+		return &Result{MainPath: mainPath, LineMap: draftMap}, &CompileError{Msg: err.Error()}
 	}
 
 	final, autoImports := reconcileImports(explicit, processed)
 	src, lineMap := draft, draftMap
 	if !sameImports(explicit, final) {
-		src, lineMap = assemble(p, st, sn, final)
+		src, lineMap = assemble(mainPath, st, sn, final)
 	}
 
 	res := &Result{
-		Dir:          p.RunDir(),
-		MainPath:     filepath.Join(p.RunDir(), mainFileName),
-		LineMap:      lineMap,
-		AutoImports:  autoImports,
-		Imports:      importMap(final),
-		FinalImports: final,
+		Dir:           runDir,
+		MainPath:      mainPath,
+		LineMap:       lineMap,
+		AutoImports:   autoImports,
+		ImportsByName: importMap(final),
+		FinalImports:  final,
 	}
-	if err := writeRunner(p, src, res); err != nil {
+	if err := writeRunner(src, res); err != nil {
 		return nil, err
 	}
 	return res, nil
 }
 
-// processInDir runs goimports with the working directory set to the project
-// root: the goimports module resolver derives the module context from the
-// process cwd, which differs from the project when replai is used as a
-// library (tests) or invoked from elsewhere.
-func processInDir(dir, filename string, src []byte) ([]byte, error) {
-	old, err := os.Getwd()
-	if err == nil && old != dir {
-		if chErr := os.Chdir(dir); chErr == nil {
-			defer func() { _ = os.Chdir(old) }()
+// The public goimports API uses the process directory and environment.
+var importsMu sync.Mutex
+
+func processInProject(p *project.Project, filename string, src []byte) ([]byte, error) {
+	importsMu.Lock()
+	defer importsMu.Unlock()
+
+	previousDir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chdir(p.Root); err != nil {
+		return nil, err
+	}
+	defer os.Chdir(previousDir)
+
+	for _, assignment := range p.WorkEnv() {
+		key, value, _ := strings.Cut(assignment, "=")
+		restore, err := setProcessEnv(key, value)
+		if err != nil {
+			return nil, err
 		}
+		defer restore()
 	}
 	return imports.Process(filename, src, nil)
 }
 
-func mergeImports(st *session.State, sn *parse.Snippet) []*parse.Import {
-	var out []*parse.Import
-	add := func(imp *parse.Import) {
-		for _, have := range out {
-			if have.Path == imp.Path && have.Alias == imp.Alias {
-				return
-			}
+func setProcessEnv(key, value string) (func(), error) {
+	previous, existed := os.LookupEnv(key)
+	if err := os.Setenv(key, value); err != nil {
+		return nil, err
+	}
+	return func() {
+		if existed {
+			_ = os.Setenv(key, previous)
+			return
 		}
-		out = append(out, imp)
+		_ = os.Unsetenv(key)
+	}, nil
+}
+
+func mergeImports(st *session.State, sn *parse.Snippet) []*parse.Import {
+	var merged []*parse.Import
+	seen := make(map[[2]string]bool)
+	addImports := func(imports []*parse.Import) {
+		for _, imported := range imports {
+			key := [2]string{imported.Path, imported.Alias}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, imported)
+		}
 	}
 	if st != nil {
-		for _, imp := range st.Imports {
-			add(imp)
-		}
+		addImports(st.Imports)
 	}
 	if sn != nil {
-		for _, imp := range sn.Imports {
-			add(imp)
-		}
+		addImports(sn.Imports)
 	}
-	return out
+	return merged
 }
 
 // reconcileImports diffs the goimports result against the explicit set:
@@ -204,8 +233,9 @@ func importMap(imps []*parse.Import) map[string]string {
 
 // lineWriter builds the generated source while tracking line numbers.
 type lineWriter struct {
-	b    strings.Builder
-	line int // line number of the next line to be written (1-based)
+	b       strings.Builder
+	line    int // line number of the next line to be written (1-based)
+	lineMap []*LineRange
 }
 
 func newLineWriter() *lineWriter { return &lineWriter{line: 1} }
@@ -216,137 +246,193 @@ func (w *lineWriter) writeLine(s string) {
 	w.line++
 }
 
-// writeBlock writes user source verbatim (no added indentation, so columns in
-// compiler errors stay exact) and returns its generated line span.
-func (w *lineWriter) writeBlock(src string, suffix string) (start, end int) {
+// writeMappedBlock writes user source without extra indentation so generated
+// columns match the snippet. It records the corresponding generated span.
+func (w *lineWriter) writeMappedBlock(src, suffix string, entry int, pos *parse.Position) {
 	lines := strings.Split(strings.TrimRight(src, "\n"), "\n")
-	start = w.line
-	for i, line := range lines {
-		if i == len(lines)-1 && suffix != "" {
-			line += suffix
-		}
+	lines[len(lines)-1] += suffix
+	start := w.line
+	for _, line := range lines {
 		w.writeLine(line)
 	}
-	return start, w.line - 1
+	w.mapRange(start, entry, pos, 1)
+}
+
+func (w *lineWriter) mapRange(start, entry int, pos *parse.Position, generatedColumn int) {
+	// Older session entries lack an original source position.
+	if pos == nil {
+		pos = &parse.Position{Line: 1, Column: 1}
+	}
+	w.lineMap = append(w.lineMap, &LineRange{
+		Start: start, End: w.line - 1, Entry: entry,
+		SrcStart: pos.Line, SrcColumnOffset: pos.Column - generatedColumn,
+	})
+}
+
+func (w *lineWriter) writeWrappedBlock(function, source string, entry int, pos *parse.Position) {
+	w.writeLine(function + "(")
+	w.writeMappedBlock(source, ",", entry, pos)
+	w.writeLine(")")
 }
 
 // assemble renders the generated main.go and its line map.
-func assemble(p *project.Project, st *session.State, sn *parse.Snippet, imps []*parse.Import) (string, []*LineRange) {
-	w := newLineWriter()
-	var lineMap []*LineRange
-	mark := func(start, end, entry, srcStart int) {
-		if end >= start {
-			lineMap = append(lineMap, &LineRange{Start: start, End: end, Entry: entry, SrcStart: srcStart})
-		}
-	}
-
-	w.writeLine("// Code generated by replai. DO NOT EDIT.")
-	w.writeLine(mainPackageClause)
-	w.writeLine("")
-	if len(imps) > 0 {
-		w.writeLine("import (")
-		for _, imp := range imps {
-			if imp.Alias != "" {
-				w.writeLine("\t" + imp.Alias + " " + strconv.Quote(imp.Path))
-			} else {
-				w.writeLine("\t" + strconv.Quote(imp.Path))
-			}
-		}
-		w.writeLine(")")
-		w.writeLine("")
-	}
-
+func assemble(mainPath string, st *session.State, sn *parse.Snippet, imports []*parse.Import) (string, []*LineRange) {
 	var entries []*session.Entry
 	if st != nil {
 		entries = st.Entries
 	}
 
-	// Hoisted declarations from session entries, then from the current snippet.
-	for i, e := range entries {
-		if e.Kind == parse.KindDecls.String() {
-			start, end := w.writeBlock(e.Source, "")
-			mark(start, end, i, 1)
-			w.writeLine("")
-		}
+	var currentImports []*parse.Import
+	if sn != nil {
+		currentImports = sn.Imports
 	}
-	if sn != nil && sn.Kind == parse.KindDecls {
-		start, end := w.writeBlock(sn.Source, "")
-		mark(start, end, EntryCurrent, 1)
-		w.writeLine("")
-	}
+	w := newLineWriter()
+	w.writeHeader(imports, currentImports)
+	w.writeDeclarations(entries, sn)
 
 	w.writeLine("func replaiBody(rc *replaiCtx) {")
-	var useVars []string
-	seenVar := map[string]bool{}
-	addVars := func(names []string) {
-		for _, n := range names {
-			if !seenVar[n] {
-				seenVar[n] = true
-				useVars = append(useVars, n)
-			}
-		}
-	}
-	for i, e := range entries {
-		switch e.Kind {
-		case parse.KindStmts.String():
-			start, end := w.writeBlock(e.Source, "")
-			mark(start, end, i, 1)
-			addVars(sortedKeys(e.Defined))
-		case parse.KindExpr.String():
-			w.writeLine("replaiDiscard(")
-			start, end := w.writeBlock(e.Source, ",")
-			mark(start, end, i, 1)
-			w.writeLine(")")
-		}
-	}
-
+	w.writeReplay(entries)
 	w.writeLine("rc.replaiBegin()")
-	if sn != nil {
-		switch sn.Kind {
-		case parse.KindExpr:
-			w.writeLine("replaiCapture(")
-			start, end := w.writeBlock(sn.Source, ",")
-			mark(start, end, EntryCurrent, 1)
-			w.writeLine(")")
-		case parse.KindStmts:
-			start, end := w.writeBlock(sn.Source, "")
-			mark(start, end, EntryCurrent, 1)
-			if sn.TailExpr != "" {
-				w.writeLine("replaiCapture(")
-				ts, te := w.writeBlock(sn.TailExpr, ",")
-				mark(ts, te, EntryCurrent, sn.TailLine)
-				w.writeLine(")")
-			}
-		}
-	}
+	w.writeSnippet(sn)
 	w.writeLine("rc.replaiEnd()")
-	if sn != nil && sn.Kind == parse.KindStmts {
-		for _, name := range sn.Defined {
-			w.writeLine(fmt.Sprintf("rc.replaiDefined(%q, %s)", name, name))
-		}
-		addVars(sn.Defined)
-	}
-	if len(useVars) > 0 {
-		w.writeLine("replaiUse(" + strings.Join(useVars, ", ") + ")")
+	defined := w.writeDefinedVariables(sn)
+	if names := usedVariables(entries, defined); len(names) > 0 {
+		w.writeLine("replaiUse(" + strings.Join(names, ", ") + ")")
 	}
 	w.writeLine("}")
 	w.writeLine("")
 
-	mainPath := filepath.Join(p.RunDir(), mainFileName)
+	w.writeEntryPoint(mainPath)
+	return w.b.String(), w.lineMap
+}
+
+func (w *lineWriter) writeHeader(imports, currentImports []*parse.Import) {
+	w.writeLine("// Code generated by replai. DO NOT EDIT.")
+	w.writeLine(mainPackageClause)
+	w.writeLine("")
+	if len(imports) == 0 {
+		return
+	}
+
+	w.writeLine("import (")
+	for _, imported := range imports {
+		line := importIndent
+		if imported.Alias != "" {
+			line += imported.Alias + " "
+		}
+		w.writeLine(line + strconv.Quote(imported.Path))
+		if pos := currentImportPosition(currentImports, imported); pos != nil {
+			w.mapRange(w.line-1, EntryCurrent, pos, len(importIndent)+1)
+		}
+	}
+	w.writeLine(")")
+	w.writeLine("")
+}
+
+func currentImportPosition(imports []*parse.Import, generated *parse.Import) *parse.Position {
+	var position *parse.Position
+	matches := 0
+	for _, imported := range imports {
+		if imported.Path != generated.Path {
+			continue
+		}
+		if imported.Alias == generated.Alias {
+			return imported.Position
+		}
+		position = imported.Position
+		matches++
+	}
+	// Goimports can turn a single unused explicit import into a blank import.
+	if generated.Alias == "_" && matches == 1 {
+		return position
+	}
+	return nil
+}
+
+func (w *lineWriter) writeDeclarations(entries []*session.Entry, sn *parse.Snippet) {
+	for i, entry := range entries {
+		if entry.Kind != parse.KindDecls.String() {
+			continue
+		}
+		w.writeMappedBlock(entry.Source, "", i, entry.Position)
+		w.writeLine("")
+	}
+	if sn != nil && sn.Kind == parse.KindDecls {
+		w.writeMappedBlock(sn.Source, "", EntryCurrent, sn.SourcePosition)
+		w.writeLine("")
+	}
+}
+
+func (w *lineWriter) writeReplay(entries []*session.Entry) {
+	for i, entry := range entries {
+		switch entry.Kind {
+		case parse.KindStmts.String():
+			w.writeMappedBlock(entry.Source, "", i, entry.Position)
+		case parse.KindExpr.String():
+			w.writeWrappedBlock("replaiDiscard", entry.Source, i, entry.Position)
+		}
+	}
+}
+
+func (w *lineWriter) writeSnippet(sn *parse.Snippet) {
+	if sn == nil {
+		return
+	}
+	switch sn.Kind {
+	case parse.KindExpr:
+		w.writeWrappedBlock("replaiCapture", sn.Source, EntryCurrent, sn.SourcePosition)
+	case parse.KindStmts:
+		w.writeMappedBlock(sn.Source, "", EntryCurrent, sn.SourcePosition)
+		if sn.TailExpr != "" {
+			w.writeWrappedBlock("replaiCapture", sn.TailExpr, EntryCurrent, sn.TailPosition)
+		}
+	}
+}
+
+func (w *lineWriter) writeDefinedVariables(sn *parse.Snippet) []string {
+	if sn == nil || sn.Kind != parse.KindStmts {
+		return nil
+	}
+	for _, name := range sn.Defined {
+		w.writeLine(fmt.Sprintf("rc.replaiDefined(%q, %s)", name, name))
+	}
+	return sn.Defined
+}
+
+func usedVariables(entries []*session.Entry, defined []string) []string {
+	var names []string
+	seen := make(map[string]bool)
+	addNames := func(vars []string) {
+		for _, name := range vars {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	for _, entry := range entries {
+		if entry.Kind == parse.KindStmts.String() {
+			addNames(sortedKeys(entry.Defined))
+		}
+	}
+	addNames(defined)
+	return names
+}
+
+func (w *lineWriter) writeEntryPoint(mainPath string) {
 	w.writeLine("const replaiGenFile = " + strconv.Quote(mainPath))
 	w.writeLine("")
 	w.writeLine("func main() { replaiRun(replaiBody, replaiGenLineMap, replaiGenFile) }")
 	w.writeLine("")
 	w.writeLine("var replaiGenLineMap = []replaiLineRange{")
-	for _, lr := range lineMap {
+	for _, lr := range w.lineMap {
 		if lr.Entry == EntryHarness {
 			continue
 		}
 		w.writeLine(fmt.Sprintf("\t{Start: %d, End: %d, Entry: %d, SrcStart: %d},", lr.Start, lr.End, lr.Entry, lr.SrcStart))
 	}
 	w.writeLine("}")
-
-	return w.b.String(), lineMap
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -358,15 +444,9 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-// writeRunner clears the run directory and writes main.go plus the rewritten
-// evalrt runtime files.
-func writeRunner(p *project.Project, mainSrc string, res *Result) error {
-	if err := os.RemoveAll(res.Dir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(res.Dir, dirPerm); err != nil {
-		return err
-	}
+// writeRunner writes main.go and the runtime files, overwriting the sources
+// from a previous build attempt within the same evaluation.
+func writeRunner(mainSrc string, res *Result) error {
 	if err := os.WriteFile(res.MainPath, []byte(mainSrc), filePerm); err != nil {
 		return err
 	}

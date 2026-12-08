@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +21,7 @@ import (
 	"github.com/ensoria/replai/internal/suggest"
 )
 
-// Exit codes per spec §4.2.
+// Exit codes distinguish success, evaluation failure, usage error, and timeout.
 const (
 	ExitOK      = 0
 	ExitEval    = 1
@@ -26,18 +29,18 @@ const (
 	ExitTimeout = 124
 )
 
-const buildTimeout = 5 * time.Minute
+const (
+	buildTimeout  = 5 * time.Minute
+	runnerBinName = "runner"
+)
 
 // voidValueMarker is the compiler wording for calling a void function in
 // value position; it triggers the transparent statement retry.
 const voidValueMarker = "used as value"
 
-// Compiler wordings for an import not satisfied by go.mod; they trigger the
-// sibling-workspace retry.
-const (
-	missingModuleMarker    = "no required module provides package"
-	cannotFindModuleMarker = "cannot find module providing package"
-)
+// Missing imports are retried only when the diagnostic names an explicit
+// import provided by a sibling module.
+var missingImportPattern = regexp.MustCompile(`(?:no required module provides package|cannot find module providing package) ([^\s;:]+)|package ([^\s;:]+) is not in std`)
 
 // Options carries evaluation limits, mirrored from CLI flags.
 type Options struct {
@@ -50,8 +53,7 @@ type Options struct {
 	Restrict  bool
 }
 
-// Imports blocked under --restrict. Static and best-effort by design: true
-// sandboxing is out of scope per spec §8.
+// restrictedImports lists blocked paths and subpackage roots for --restrict.
 var restrictedImports = []string{"os", "os/exec", "syscall", "net"}
 
 // Engine evaluates snippets against a project, optionally continuing a
@@ -61,24 +63,50 @@ type Engine struct {
 	Opts    *Options
 }
 
-// New returns an engine for the project. A previously generated sibling
-// workspace is exported to the process environment so import resolution
-// (goimports, go/packages) sees the same module graph as the build.
+// New returns an engine for the project.
 func New(p *project.Project, opts *Options) *Engine {
-	applyWorkEnv(p)
 	return &Engine{Project: p, Opts: opts}
 }
 
-func missingModule(msg string) bool {
-	return strings.Contains(msg, missingModuleMarker) || strings.Contains(msg, cannotFindModuleMarker)
+type evaluationAttempt struct {
+	dir              string
+	input            string
+	workspaceRetried bool
+	voidRetried      bool
 }
 
-func applyWorkEnv(p *project.Project) {
-	for _, kv := range p.WorkEnv() {
-		if i := strings.IndexByte(kv, '='); i > 0 {
-			_ = os.Setenv(kv[:i], kv[i+1:])
+func (e *Engine) trySiblingWorkspace(st *session.State, sn *parse.Snippet, attempt *evaluationAttempt, diagnostic string) (bool, error) {
+	if attempt.workspaceRetried {
+		return false, nil
+	}
+	for _, match := range missingImportPattern.FindAllStringSubmatch(diagnostic, -1) {
+		path := match[1]
+		if path == "" {
+			path = match[2]
+		}
+		if !hasImport(sn.Imports, path) && (st == nil || !hasImport(st.Imports, path)) {
+			continue
+		}
+		created, err := e.Project.EnsureSiblingWork(path)
+		if err != nil {
+			return created, err
+		}
+		if !created {
+			continue
+		}
+		attempt.workspaceRetried = true
+		return true, nil
+	}
+	return false, nil
+}
+
+func hasImport(imports []*parse.Import, path string) bool {
+	for _, imported := range imports {
+		if imported.Path == path {
+			return true
 		}
 	}
+	return false
 }
 
 // Outcome is the printable result of one evaluation.
@@ -90,18 +118,21 @@ type Outcome struct {
 // Eval classifies and evaluates one snippet. st may be nil for one-shot
 // evaluation; when non-nil it is mutated (entries appended) on success.
 func (e *Engine) Eval(st *session.State, input string) *Outcome {
-	vars := map[string]bool{}
-	if st != nil {
-		vars = st.VarNames()
-	}
-	sn, err := parse.Classify(input, vars)
+	sn, err := parse.Classify(input, sessionVars(st))
 	if err != nil {
 		return e.parseFailure(err)
 	}
 	if sn.Kind == parse.KindMeta {
 		return e.runMeta(st, sn.Meta)
 	}
-	env, exit := e.evalSnippet(st, sn, false)
+	runDir, err := e.Project.NewRunDir()
+	if err != nil {
+		env := envelope.NewError(envelope.KindInternal, err.Error())
+		return &Outcome{Output: env.Marshal(e.Opts.MaxOutput), ExitCode: ExitUsage}
+	}
+	defer os.RemoveAll(runDir)
+
+	env, exit := e.evalSnippet(st, sn, &evaluationAttempt{dir: runDir, input: input})
 	if exit == ExitOK && st != nil {
 		persist(st, sn, env)
 		// Resolved auto-imports become session imports so replays and later
@@ -126,84 +157,108 @@ func (e *Engine) parseFailure(err error) *Outcome {
 	return &Outcome{Output: env.Marshal(e.Opts.MaxOutput), ExitCode: ExitEval}
 }
 
-func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, retried bool) (*envelope.Envelope, int) {
-	res, err := codegen.Generate(e.Project, st, sn)
-	if ce, ok := err.(*codegen.CompileError); ok && missingModule(ce.Msg) {
-		// A sibling monorepo module may provide the import: generate
-		// .replai/go.work once and regenerate with workspace resolution.
-		if created, werr := e.Project.EnsureSiblingWork(); werr == nil && created {
-			applyWorkEnv(e.Project)
-			res, err = codegen.Generate(e.Project, st, sn)
+func (e *Engine) evalSnippet(st *session.State, sn *parse.Snippet, attempt *evaluationAttempt) (*envelope.Envelope, int) {
+	res, err := codegen.Generate(e.Project, st, sn, attempt.dir)
+	if ce, ok := err.(*codegen.CompileError); ok && res != nil {
+		created, workErr := e.trySiblingWorkspace(st, sn, attempt, ce.Msg)
+		if workErr != nil {
+			return envelope.NewError(envelope.KindInternal, workErr.Error()), ExitUsage
 		}
+		if created {
+			return e.evalSnippet(st, sn, attempt)
+		}
+		return e.buildFailure(st, sn, res, ce.Msg), ExitEval
 	}
 	if err != nil {
-		if ce, ok := err.(*codegen.CompileError); ok && res != nil {
-			return e.buildFailure(st, sn, res, ce.Msg), ExitEval
-		}
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}
 
-	if e.Opts.Restrict {
-		if blocked := e.restrictedImport(res.Imports); blocked != "" {
-			env := envelope.NewError(envelope.KindInternal,
-				fmt.Sprintf("import %q is blocked by --restrict (static check; blocked: %s)", blocked, strings.Join(restrictedImports, ", ")))
-			env.Error.Suggestion = "drop --restrict to allow file/network/exec access"
-			return env, ExitUsage
-		}
+	if blocked := e.restrictedImport(res.FinalImports); blocked != "" {
+		env := envelope.NewError(envelope.KindInternal,
+			fmt.Sprintf("import %q is blocked by --restrict (static check; blocked: %s)", blocked, strings.Join(restrictedImports, ", ")))
+		env.Error.Suggestion = "drop --restrict to allow file/network/exec access"
+		return env, ExitUsage
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 	defer cancel()
-	buildErr := runner.Build(ctx, e.Project.Root, res.FilePaths, e.Project.RunnerBin(), e.Project.WorkEnv())
-	if be, ok := buildErr.(*runner.BuildError); ok && missingModule(be.Stderr) {
-		// A sibling monorepo module may provide the package: generate
-		// .replai/go.work once and retry. Later builds pick it up via WorkEnv.
-		if created, werr := e.Project.EnsureSiblingWork(); werr == nil && created {
-			applyWorkEnv(e.Project)
-			buildErr = runner.Build(ctx, e.Project.Root, res.FilePaths, e.Project.RunnerBin(), e.Project.WorkEnv())
-		}
-	}
-	if err := buildErr; err != nil {
-		be, ok := err.(*runner.BuildError)
-		if !ok {
-			return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
-		}
-		// Transparent retry: a void call cannot be captured as a value, so
-		// re-evaluate the snippet as statements.
-		captured := sn.Kind == parse.KindExpr || sn.TailExpr != ""
-		if !retried && captured && strings.Contains(be.Stderr, voidValueMarker) {
-			vars := map[string]bool{}
-			if st != nil {
-				vars = st.VarNames()
-			}
-			if stmtSn, perr := parse.AsStmts(fullSource(sn), vars); perr == nil {
-				stmtSn.Imports = sn.Imports
-				env, exit := e.evalSnippet(st, stmtSn, true)
-				if exit == ExitOK {
-					*sn = *stmtSn
-				}
-				return env, exit
-			}
-		}
-		return e.buildFailure(st, sn, res, be.Stderr), ExitEval
+	bin := filepath.Join(attempt.dir, runnerBinName)
+	err = runner.Build(ctx, e.Project.Root, res.FilePaths, bin, e.Project.WorkEnv())
+	if err == nil {
+		return e.runSnippet(sn, res, bin)
 	}
 
-	run, err := runner.Run(e.Project.Root, e.Project.RunnerBin(), e.runEnv(), e.Opts.Timeout)
+	be, ok := err.(*runner.BuildError)
+	if !ok {
+		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
+	}
+	created, workErr := e.trySiblingWorkspace(st, sn, attempt, be.Stderr)
+	if workErr != nil {
+		return envelope.NewError(envelope.KindInternal, workErr.Error()), ExitUsage
+	}
+	if created {
+		return e.evalSnippet(st, sn, attempt)
+	}
+
+	statements := attempt.retryAsStatements(st, sn, be.Stderr)
+	if statements == nil {
+		return e.buildFailure(st, sn, res, be.Stderr), ExitEval
+	}
+	env, exit := e.evalSnippet(st, statements, attempt)
+	if exit == ExitOK {
+		*sn = *statements
+	}
+	return env, exit
+}
+
+// retryAsStatements handles a void call that was initially compiled in a
+// position that required a value.
+func (attempt *evaluationAttempt) retryAsStatements(st *session.State, sn *parse.Snippet, diagnostic string) *parse.Snippet {
+	captured := sn.Kind == parse.KindExpr || sn.TailExpr != ""
+	if attempt.voidRetried || !captured || !strings.Contains(diagnostic, voidValueMarker) {
+		return nil
+	}
+
+	statements, err := parse.AsStmts(attempt.input, sessionVars(st))
+	if err != nil {
+		return nil
+	}
+	attempt.voidRetried = true
+	return statements
+}
+
+func sessionVars(st *session.State) map[string]bool {
+	if st != nil {
+		return st.VarNames()
+	}
+	return map[string]bool{}
+}
+
+func (e *Engine) runSnippet(sn *parse.Snippet, res *codegen.Result, bin string) (*envelope.Envelope, int) {
+	run, err := runner.Run(e.Project.Root, bin, append(e.Project.WorkEnv(), e.runEnv()...), e.Opts.Timeout)
 	if err != nil {
 		return envelope.NewError(envelope.KindInternal, err.Error()), ExitUsage
 	}
 	return e.assemble(sn, res, run)
 }
 
-func (e *Engine) restrictedImport(imports map[string]string) string {
-	for _, path := range imports {
-		for _, blocked := range restrictedImports {
-			if path == blocked || strings.HasPrefix(path, blocked+"/") {
-				return path
-			}
+func (e *Engine) restrictedImport(imports []*parse.Import) string {
+	if !e.Opts.Restrict {
+		return ""
+	}
+	first := ""
+	for _, imported := range imports {
+		path := imported.Path
+		if first != "" && path >= first {
+			continue
+		}
+		if slices.ContainsFunc(restrictedImports, func(blocked string) bool {
+			return path == blocked || strings.HasPrefix(path, blocked+"/")
+		}) {
+			first = path
 		}
 	}
-	return ""
+	return first
 }
 
 func (e *Engine) runEnv() []string {
@@ -226,16 +281,14 @@ func (e *Engine) buildFailure(st *session.State, sn *parse.Snippet, res *codegen
 	}
 
 	env := envelope.NewError(envelope.KindCompile, primary.Msg)
-	switch primary.Origin {
-	case errmap.OriginSnippet:
-		env.Error.Position = &envelope.Position{Line: primary.Line, Column: primary.Column}
-	case errmap.OriginEntry:
+	env.Error.Position = primary.Position()
+	if primary.Origin == errmap.OriginEntry {
 		env.Error.Message = fmt.Sprintf("in session entry %d (%s): %s",
 			primary.Entry, entrySummary(st, primary.Entry), primary.Msg)
 		env.Error.Suggestion = "a prior session entry no longer compiles; fix it by redefining, or use :reset to clear the session"
 	}
 	if env.Error.Suggestion == "" {
-		env.Error.Suggestion = suggest.ForBuildError(e.Project.Root, primary.Msg, res.Imports, e.localNames(st, sn))
+		env.Error.Suggestion = suggest.ForBuildError(e.Project, primary.Msg, res.ImportsByName, e.localNames(st, sn))
 	}
 	return env
 }
@@ -317,16 +370,10 @@ func (e *Engine) assemble(sn *parse.Snippet, res *codegen.Result, run *runner.Re
 	default:
 		env.Values = run.Wire.Values
 	}
-	return env, ExitOK
-}
-
-// fullSource reassembles the snippet source including a split-off tail
-// expression.
-func fullSource(sn *parse.Snippet) string {
-	if sn.TailExpr == "" {
-		return sn.Source
+	if run.Wire.ValueJSONTruncated {
+		env.MarkValueJSONTruncated()
 	}
-	return sn.Source + "\n" + sn.TailExpr
+	return env, ExitOK
 }
 
 // persist appends the evaluated snippet to the session so later evals replay
@@ -337,7 +384,7 @@ func persist(st *session.State, sn *parse.Snippet, env *envelope.Envelope) {
 	if sn.Kind == parse.KindImportOnly {
 		return
 	}
-	entry := &session.Entry{Kind: sn.Kind.String(), Source: sn.Source, DeclNames: sn.DeclNames}
+	entry := &session.Entry{Kind: sn.Kind.String(), Source: sn.Source, Position: sn.SourcePosition, DeclNames: sn.DeclNames}
 	if len(sn.Defined) > 0 {
 		entry.Defined = map[string]string{}
 		typeOf := map[string]string{}
@@ -351,6 +398,6 @@ func persist(st *session.State, sn *parse.Snippet, env *envelope.Envelope) {
 	st.Entries = append(st.Entries, entry)
 	// A split-off tail expression is replayed separately for its side effects.
 	if sn.TailExpr != "" {
-		st.Entries = append(st.Entries, &session.Entry{Kind: parse.KindExpr.String(), Source: sn.TailExpr})
+		st.Entries = append(st.Entries, &session.Entry{Kind: parse.KindExpr.String(), Source: sn.TailExpr, Position: sn.TailPosition})
 	}
 }

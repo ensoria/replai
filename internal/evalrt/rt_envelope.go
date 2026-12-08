@@ -14,10 +14,11 @@ import "encoding/json"
 
 // ReplaiResult is the child-side evaluation result sent over the envelope fd.
 type ReplaiResult struct {
-	Values     []*ReplaiValue   `json:"values"`
-	Defined    []*ReplaiDefined `json:"defined"`
-	DurationMS int64            `json:"duration_ms"`
-	Panic      *ReplaiPanic     `json:"panic,omitempty"`
+	Values             []*ReplaiValue   `json:"values"`
+	Defined            []*ReplaiDefined `json:"defined"`
+	DurationMS         int64            `json:"duration_ms"`
+	Panic              *ReplaiPanic     `json:"panic,omitempty"`
+	ValueJSONTruncated bool             `json:"value_json_truncated,omitempty"`
 }
 
 // ReplaiValue is one captured evaluation result.
@@ -28,7 +29,7 @@ type ReplaiValue struct {
 	Err  *ReplaiErrValue `json:"err,omitempty"`
 }
 
-// ReplaiErrValue is a trailing `error` return value, split out per spec §4.1.
+// ReplaiErrValue describes a trailing error separately from the other return values.
 type ReplaiErrValue struct {
 	Nil     bool   `json:"nil"`
 	Message string `json:"message,omitempty"`

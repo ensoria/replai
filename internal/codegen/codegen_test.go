@@ -14,8 +14,11 @@ import (
 	"github.com/ensoria/replai/internal/session"
 )
 
+const relativeWorkFile = "relative.go.work"
+
 var _ = Describe("Generate", func() {
 	var p *project.Project
+	var runDir string
 
 	BeforeEach(func() {
 		root := GinkgoT().TempDir()
@@ -24,6 +27,8 @@ var _ = Describe("Generate", func() {
 		p, err = project.Find(root)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(p.EnsureLayout()).To(Succeed())
+		runDir, err = p.NewRunDir()
+		Expect(err).NotTo(HaveOccurred())
 	})
 
 	classify := func(src string, vars map[string]bool) *parse.Snippet {
@@ -39,7 +44,7 @@ var _ = Describe("Generate", func() {
 	}
 
 	It("wraps an expression in replaiCapture and writes the runtime files", func() {
-		res, err := codegen.Generate(p, nil, classify("1 + 2", nil))
+		res, err := codegen.Generate(p, nil, classify("1 + 2", nil), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		src := readMain(res)
 		Expect(src).To(ContainSubstring("replaiCapture("))
@@ -56,7 +61,7 @@ var _ = Describe("Generate", func() {
 	})
 
 	It("maps the snippet to exact generated lines", func() {
-		res, err := codegen.Generate(p, nil, classify("1 + 2", nil))
+		res, err := codegen.Generate(p, nil, classify("1 + 2", nil), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		var snippetRange *codegen.LineRange
 		for _, lr := range res.LineMap {
@@ -70,7 +75,7 @@ var _ = Describe("Generate", func() {
 	})
 
 	It("auto-imports referenced stdlib packages and reports them", func() {
-		res, err := codegen.Generate(p, nil, classify(`strings.ToUpper("a")`, nil))
+		res, err := codegen.Generate(p, nil, classify(`strings.ToUpper("a")`, nil), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.AutoImports).To(ContainElement("strings"))
 		Expect(readMain(res)).To(ContainSubstring(`"strings"`))
@@ -78,7 +83,7 @@ var _ = Describe("Generate", func() {
 
 	It("preserves an explicitly requested but unused import as a blank import", func() {
 		st := &session.State{Imports: []*parse.Import{{Path: "fmt"}}}
-		res, err := codegen.Generate(p, st, classify("1 + 2", nil))
+		res, err := codegen.Generate(p, st, classify("1 + 2", nil), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(readMain(res)).To(ContainSubstring(`_ "fmt"`))
 	})
@@ -88,7 +93,7 @@ var _ = Describe("Generate", func() {
 			{Kind: "stmt", Source: "x := 1", Defined: map[string]string{"x": "int"}},
 			{Kind: "expr", Source: "x + 1"},
 		}}
-		res, err := codegen.Generate(p, st, classify("x * 2", st.VarNames()))
+		res, err := codegen.Generate(p, st, classify("x * 2", st.VarNames()), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		src := readMain(res)
 		Expect(src).To(ContainSubstring("x := 1"))
@@ -105,7 +110,7 @@ var _ = Describe("Generate", func() {
 		st := &session.State{Entries: []*session.Entry{
 			{Kind: "decl", Source: "func double(n int) int { return n * 2 }", DeclNames: []string{"double"}},
 		}}
-		res, err := codegen.Generate(p, st, classify("y := double(2)", st.VarNames()))
+		res, err := codegen.Generate(p, st, classify("y := double(2)", st.VarNames()), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		src := readMain(res)
 		idxDecl := strings.Index(src, "func double")
@@ -114,8 +119,51 @@ var _ = Describe("Generate", func() {
 		Expect(src).To(ContainSubstring(`rc.replaiDefined("y", y)`))
 	})
 
+	It("maps hoisted declarations, replayed entries, and both parts of the current snippet in source order", func() {
+		st := &session.State{Entries: []*session.Entry{
+			{Kind: "stmt", Source: "x := 1", Defined: map[string]string{"x": "int"}},
+			{Kind: "decl", Source: "func double(n int) int { return n * 2 }"},
+			{Kind: "expr", Source: "x + 1"},
+		}}
+		res, err := codegen.Generate(p, st, classify("y := double(x)\n\ny + x", st.VarNames()), runDir)
+		Expect(err).NotTo(HaveOccurred())
+		src := readMain(res)
+		lines := strings.Split(src, "\n")
+
+		Expect(res.LineMap).To(HaveLen(5))
+		want := []struct {
+			Entry, SrcLine int
+			Text           string
+		}{
+			{1, 1, "func double(n int) int { return n * 2 }"},
+			{0, 1, "x := 1"},
+			{2, 1, "x + 1,"},
+			{codegen.EntryCurrent, 1, "y := double(x)"},
+			{codegen.EntryCurrent, 3, "y + x,"},
+		}
+		for i, mapped := range res.LineMap {
+			Expect(mapped.Entry).To(Equal(want[i].Entry))
+			Expect(mapped.SrcStart).To(Equal(want[i].SrcLine))
+			Expect(mapped.End).To(Equal(mapped.Start))
+			Expect(lines[mapped.Start-1]).To(Equal(want[i].Text))
+		}
+		Expect(src).To(ContainSubstring("replaiUse(x, y)"))
+	})
+
+	It("restores the working directory and workspace environment after processing imports", func() {
+		GinkgoT().Setenv("GOWORK", relativeWorkFile)
+		before, err := os.Getwd()
+		Expect(err).NotTo(HaveOccurred())
+		_, err = codegen.Generate(p, nil, classify("1 + 2", nil), runDir)
+		Expect(err).NotTo(HaveOccurred())
+		after, err := os.Getwd()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(after).To(Equal(before))
+		Expect(os.Getenv("GOWORK")).To(Equal(relativeWorkFile))
+	})
+
 	It("captures a split-off trailing expression", func() {
-		res, err := codegen.Generate(p, nil, classify("x := 1\nx + 1", nil))
+		res, err := codegen.Generate(p, nil, classify("x := 1\nx + 1", nil), runDir)
 		Expect(err).NotTo(HaveOccurred())
 		src := readMain(res)
 		Expect(src).To(ContainSubstring("x := 1"))

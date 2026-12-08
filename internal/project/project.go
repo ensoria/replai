@@ -1,12 +1,12 @@
 package project
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"golang.org/x/mod/modfile"
 )
 
 const (
@@ -15,9 +15,8 @@ const (
 
 	replaiDirName   = ".replai"
 	runDirName      = "run"
-	cacheDirName    = "cache"
 	sessionsDirName = "sessions"
-	runnerBinName   = "runner"
+	runDirPrefix    = "eval-"
 
 	gitignoreName    = ".gitignore"
 	gitignoreContent = "*\n"
@@ -25,70 +24,70 @@ const (
 	dirPerm = 0o755
 )
 
-// ErrNotFound is returned when no go.mod/go.work is found upwards from the
-// starting directory.
-var ErrNotFound = errors.New("no go.mod or go.work found in this directory or any parent; run replai inside a Go project")
+// ErrNotFound reports that the current directory is outside a Go module.
+var ErrNotFound = errors.New("no go.mod found in this directory or any parent; run replai inside a Go module")
 
-// Project is the Go module (or workspace) replai operates on.
+// ErrWorkspaceRoot reports that a workspace exists without a containing module.
+var ErrWorkspaceRoot = errors.New("no go.mod found in this directory; run replai inside a workspace member module")
+
+// Project is the Go module replai operates on.
 type Project struct {
-	// Root is the directory containing go.mod (or go.work).
+	// Root is the physical directory containing go.mod.
 	Root string
-	// ModulePath is the module path from go.mod; empty for a bare workspace root.
+	// ModulePath is the module path declared in go.mod.
 	ModulePath string
-	// HasGoWork reports whether the project root has its own go.work.
-	HasGoWork bool
+
+	userWorkspace string
+	workspace     string
 }
 
-// Find walks upwards from start looking for go.mod or go.work.
+// Find resolves symbolic links and walks up to the nearest Go module.
 func Find(start string) (*Project, error) {
-	dir, err := filepath.Abs(start)
+	abs, err := filepath.Abs(start)
 	if err != nil {
 		return nil, err
 	}
-	for {
-		modPath := filepath.Join(dir, goModFile)
-		workPath := filepath.Join(dir, goWorkFile)
-		_, modErr := os.Stat(modPath)
-		_, workErr := os.Stat(workPath)
-		if modErr == nil || workErr == nil {
-			p := &Project{Root: dir, HasGoWork: workErr == nil}
-			if modErr == nil {
-				mp, err := modulePath(modPath)
-				if err != nil {
-					return nil, err
-				}
-				p.ModulePath = mp
-			}
-			return p, nil
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return nil, ErrNotFound
-		}
-		dir = parent
+	physical, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
 	}
+
+	dir, data, err := findModule(physical)
+	if err == ErrNotFound && findWorkspaceFile(physical) != "" {
+		return nil, ErrWorkspaceRoot
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	module := modfile.ModulePath(data)
+	if module == "" {
+		return nil, fmt.Errorf("no module directive in %s", filepath.Join(dir, goModFile))
+	}
+	p := &Project{Root: dir, ModulePath: module}
+	p.selectWorkspace()
+	return p, nil
 }
 
-func modulePath(goModPath string) (string, error) {
-	f, err := os.Open(goModPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "module ") {
-			return strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "module ")), `"`), nil
+func findModule(start string) (string, []byte, error) {
+	for dir := start; ; dir = filepath.Dir(dir) {
+		data, err := os.ReadFile(filepath.Join(dir, goModFile))
+		if err == nil {
+			return dir, data, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", nil, err
+		}
+		if filepath.Dir(dir) == dir {
+			return "", nil, ErrNotFound
 		}
 	}
-	return "", fmt.Errorf("no module directive in %s", goModPath)
 }
 
 // EnsureLayout creates the .replai working directories and the self-ignoring
 // .gitignore. It never touches files outside .replai.
 func (p *Project) EnsureLayout() error {
-	for _, dir := range []string{p.RunDir(), p.CacheDir(), p.SessionsDir()} {
+	for _, dir := range []string{p.RunDir(), p.SessionsDir()} {
 		if err := os.MkdirAll(dir, dirPerm); err != nil {
 			return err
 		}
@@ -102,6 +101,10 @@ func (p *Project) EnsureLayout() error {
 
 func (p *Project) ReplaiDir() string   { return filepath.Join(p.Root, replaiDirName) }
 func (p *Project) RunDir() string      { return filepath.Join(p.ReplaiDir(), runDirName) }
-func (p *Project) CacheDir() string    { return filepath.Join(p.ReplaiDir(), cacheDirName) }
 func (p *Project) SessionsDir() string { return filepath.Join(p.ReplaiDir(), sessionsDirName) }
-func (p *Project) RunnerBin() string   { return filepath.Join(p.CacheDir(), runnerBinName) }
+
+// NewRunDir creates a private directory for one evaluation. The caller removes
+// it after the build, execution, or type check finishes.
+func (p *Project) NewRunDir() (string, error) {
+	return os.MkdirTemp(p.RunDir(), runDirPrefix)
+}

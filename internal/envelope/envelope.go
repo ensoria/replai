@@ -3,12 +3,14 @@ package envelope
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"unicode/utf8"
 
 	"github.com/ensoria/replai/internal/evalrt"
 	"github.com/ensoria/replai/internal/parse"
 )
 
-// Error kinds per spec §4.2.
+// Error kinds used in evaluation diagnostics.
 const (
 	KindCompile  = "compile"
 	KindRuntime  = "runtime"
@@ -17,24 +19,34 @@ const (
 	KindInternal = "internal"
 )
 
+// MinOutputBytes is the smallest supported positive JSON body limit.
+const MinOutputBytes = 256
+
 // Truncation priorities: what gets dropped first when the envelope exceeds
 // the --max-output budget.
 const (
-	fieldValueJSON = "value.json"
-	fieldStdout    = "stdout"
-	fieldStderr    = "stderr"
-	fieldValueRepr = "value.repr"
-	fieldErrorMsg  = "error.message"
-	fieldErrorSug  = "error.suggestion"
-	fieldStack     = "error.stack"
-	fieldMeta      = "meta"
-	fieldEnvelope  = "envelope"
+	fieldValueJSON        = "value.json"
+	fieldValuesJSON       = "values[].json"
+	fieldStdout           = "stdout"
+	fieldStderr           = "stderr"
+	fieldValueRepr        = "value.repr"
+	fieldValuesRepr       = "values[].repr"
+	fieldValueErrMessage  = "value.err.message"
+	fieldValuesErrMessage = "values[].err.message"
+	fieldErrorMsg         = "error.message"
+	fieldErrorSug         = "error.suggestion"
+	fieldStack            = "error.stack"
+	fieldMeta             = "meta"
+	fieldEnvelope         = "envelope"
 
-	truncMarker = "...(+%d chars, truncated by --max-output)"
+	truncMarker         = "...(+%d bytes, truncated by --max-output)"
+	compactMessage      = "diagnostic shortened by --max-output"
+	maxStackFrames      = 20
+	compactMessageBytes = 64
 )
 
-// Envelope is the single JSON object replai prints for every evaluation.
-// Struct field order fixes the JSON key order per spec §7.
+// Envelope is the JSON object replai prints for evaluated Go code.
+// JSON keys follow the declaration order of the fields.
 type Envelope struct {
 	OK              bool                  `json:"ok"`
 	Error           *Error                `json:"error,omitempty"`
@@ -85,69 +97,145 @@ func NewError(kind, message string) *Envelope {
 	return e
 }
 
-// Marshal renders the envelope as compact JSON, enforcing the maxOutput
-// budget. Trimmed content is always marked, never silently dropped.
+// Marshal renders an evaluation as compact JSON. A positive budget must be
+// at least MinOutputBytes. Trimming changes the response, not the evaluation.
 func (e *Envelope) Marshal(maxOutput int) []byte {
+	if data := e.marshalWithinBudget(maxOutput); data != nil {
+		return data
+	}
+
+	fields := append([]string{fieldEnvelope}, e.TruncatedFields...)
+	return marshalCompact(e.OK, e.Error, fields, maxOutput)
+}
+
+func (e *Envelope) marshalWithinBudget(maxOutput int) []byte {
 	data, err := json.Marshal(e)
 	if err != nil {
-		fallback := NewError(KindInternal, "failed to marshal envelope: "+err.Error())
-		data, _ = json.Marshal(fallback)
-		return data
+		return nil
 	}
 	if maxOutput <= 0 || len(data) <= maxOutput {
 		return data
 	}
 
-	// Keep per-field budgets proportional to the total so trimming converges
-	// even for small --max-output values.
-	keep := maxOutput / 4
-	if keep < minTrimKeepBytes {
-		keep = minTrimKeepBytes
+	trimmed := e.cloneForTrimming()
+	var withoutJSON []byte
+	if dropValueJSON(trimmed) {
+		withoutJSON = withinBudget(trimmed, maxOutput)
 	}
-	steps := []func(*Envelope) bool{
-		dropValueJSON,
-		func(e *Envelope) bool { return trimStdout(e, keep) },
-		func(e *Envelope) bool { return trimStderr(e, keep) },
-		func(e *Envelope) bool { return trimRepr(e, keep) },
-		func(e *Envelope) bool { return trimErrorMessage(e, keep) },
-		func(e *Envelope) bool { return trimErrorSuggestion(e, keep) },
+	if withoutJSON != nil {
+		return withoutJSON
+	}
+
+	if data := trimmed.marshalWithTrimmedFields(maxOutput, maxOutput/4); data != nil {
+		return data
+	}
+	return trimmed.marshalWithTrimmedFields(maxOutput, 0)
+}
+
+func (e *Envelope) marshalWithTrimmedFields(maxOutput, keep int) []byte {
+	steps := [...]func(*Envelope, int) bool{
+		trimStdout,
+		trimStderr,
+		trimRepr,
+		trimValueErrorMessages,
+		trimErrorMessage,
+		trimErrorSuggestion,
 		trimStack,
 	}
 	for _, step := range steps {
-		if !step(e) {
+		if !step(e, keep) {
 			continue
 		}
-		e.Truncated = true
-		data, err = json.Marshal(e)
-		if err == nil && len(data) <= maxOutput {
+		if data := withinBudget(e, maxOutput); data != nil {
 			return data
 		}
 	}
-	fallback := NewError(KindInternal, "output exceeded --max-output after trimming")
-	fallback.Truncated = true
-	fallback.TruncatedFields = append(append([]string{}, e.TruncatedFields...), fieldEnvelope)
-	data, err = json.Marshal(fallback)
-	if err == nil && (maxOutput <= 0 || len(data) <= maxOutput) {
-		return data
-	}
-	fallback.Error.Message = "output exceeded --max-output"
-	fallback.TruncatedFields = []string{fieldEnvelope}
-	data, _ = json.Marshal(fallback)
-	return data
+	return nil
 }
 
-// MarshalRaw renders non-envelope command output under the same output budget.
-// Oversized raw outputs are replaced by a compact truncation envelope instead
-// of silently ignoring --max-output.
+func withinBudget(e *Envelope, maxOutput int) []byte {
+	data, err := json.Marshal(e)
+	if err == nil && len(data) <= maxOutput {
+		return data
+	}
+	return nil
+}
+
+// MarshalRaw preserves the result of a meta command when its payload cannot
+// fit in the JSON body budget.
 func MarshalRaw(data []byte, maxOutput int) []byte {
 	if maxOutput <= 0 || len(data) <= maxOutput {
 		return data
 	}
-	env := NewError(KindInternal, "meta output exceeded --max-output")
-	env.Error.Suggestion = "raise --max-output to retrieve the full meta output"
-	env.Truncated = true
-	env.TruncatedFields = []string{fieldMeta}
-	return env.Marshal(maxOutput)
+	var result struct {
+		OK    bool   `json:"ok"`
+		Error *Error `json:"error"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		result.Error = &Error{Kind: KindInternal, Message: "could not read meta response"}
+	}
+	return marshalCompact(result.OK, result.Error, []string{fieldMeta}, maxOutput)
+}
+
+func marshalCompact(ok bool, diagnostic *Error, fields []string, maxOutput int) []byte {
+	out := &struct {
+		OK              bool     `json:"ok"`
+		Error           *Error   `json:"error,omitempty"`
+		Truncated       bool     `json:"truncated"`
+		TruncatedFields []string `json:"truncated_fields"`
+	}{OK: ok, Truncated: true, TruncatedFields: fields}
+	if !ok {
+		out.Error = compactDiagnostic(diagnostic)
+	}
+
+	data, _ := json.Marshal(out)
+	if out.Error == nil || maxOutput <= 0 || len(data) <= maxOutput {
+		return data
+	}
+
+	out.Error.Message = bytePrefix(out.Error.Message, compactMessageBytes/4)
+	data, _ = json.Marshal(out)
+	return data
+}
+
+func compactDiagnostic(diagnostic *Error) *Error {
+	if diagnostic == nil {
+		return &Error{Kind: KindInternal, Message: compactMessage}
+	}
+	message := compactMessage
+	if diagnostic.Message != "" {
+		message = bytePrefix(diagnostic.Message, compactMessageBytes)
+	}
+	return &Error{Kind: diagnostic.Kind, Message: message}
+}
+
+func (e *Envelope) cloneForTrimming() *Envelope {
+	out := *e
+	out.TruncatedFields = slices.Clone(e.TruncatedFields)
+	if e.Error != nil {
+		diagnostic := *e.Error
+		out.Error = &diagnostic
+	}
+	out.Value = cloneValue(e.Value)
+	if len(e.Values) != 0 {
+		out.Values = make([]*evalrt.ReplaiValue, len(e.Values))
+		for i, v := range e.Values {
+			out.Values[i] = cloneValue(v)
+		}
+	}
+	return &out
+}
+
+func cloneValue(value *evalrt.ReplaiValue) *evalrt.ReplaiValue {
+	if value == nil {
+		return nil
+	}
+	out := *value
+	if value.Err != nil {
+		returnedError := *value.Err
+		out.Err = &returnedError
+	}
+	return &out
 }
 
 func (e *Envelope) allValues() []*evalrt.ReplaiValue {
@@ -158,24 +246,37 @@ func (e *Envelope) allValues() []*evalrt.ReplaiValue {
 }
 
 func (e *Envelope) markTruncated(field string) {
-	for _, f := range e.TruncatedFields {
-		if f == field {
-			return
-		}
+	e.Truncated = true
+	if !slices.Contains(e.TruncatedFields, field) {
+		e.TruncatedFields = append(e.TruncatedFields, field)
 	}
-	e.TruncatedFields = append(e.TruncatedFields, field)
+}
+
+// MarkValueJSONTruncated records a size-based omission from the runner or
+// from trimming the public response.
+func (e *Envelope) MarkValueJSONTruncated() {
+	e.markValueFieldTruncated(fieldValueJSON, fieldValuesJSON)
+}
+
+func (e *Envelope) markValueFieldTruncated(single, multiple string) {
+	if len(e.Values) > 0 {
+		e.markTruncated(multiple)
+		return
+	}
+	e.markTruncated(single)
 }
 
 func dropValueJSON(e *Envelope) bool {
 	changed := false
 	for _, v := range e.allValues() {
-		if len(v.JSON) > 0 {
-			v.JSON = nil
-			changed = true
+		if v == nil || len(v.JSON) == 0 {
+			continue
 		}
+		v.JSON = nil
+		changed = true
 	}
 	if changed {
-		e.markTruncated(fieldValueJSON)
+		e.MarkValueJSONTruncated()
 	}
 	return changed
 }
@@ -184,7 +285,21 @@ func cutString(s string, keep int) (string, bool) {
 	if len(s) <= keep {
 		return s, false
 	}
-	return s[:keep] + fmt.Sprintf(truncMarker, len(s)-keep), true
+	if keep == 0 {
+		return "", true
+	}
+	prefix := bytePrefix(s, keep)
+	return prefix + fmt.Sprintf(truncMarker, len(s)-len(prefix)), true
+}
+
+func bytePrefix(s string, keep int) string {
+	if len(s) <= keep {
+		return s
+	}
+	for keep > 0 && !utf8.RuneStart(s[keep]) {
+		keep--
+	}
+	return s[:keep]
 }
 
 func trimStdout(e *Envelope, keep int) bool {
@@ -207,15 +322,38 @@ func trimStderr(e *Envelope, keep int) bool {
 
 func trimRepr(e *Envelope, keep int) bool {
 	changed := false
-	for _, v := range e.allValues() {
-		repr, c := cutString(v.Repr, keep)
-		if c {
-			v.Repr = repr
-			changed = true
+	for _, value := range e.allValues() {
+		if value == nil {
+			continue
 		}
+		repr, shortened := cutString(value.Repr, keep)
+		if !shortened {
+			continue
+		}
+		value.Repr = repr
+		changed = true
 	}
 	if changed {
-		e.markTruncated(fieldValueRepr)
+		e.markValueFieldTruncated(fieldValueRepr, fieldValuesRepr)
+	}
+	return changed
+}
+
+func trimValueErrorMessages(e *Envelope, keep int) bool {
+	changed := false
+	for _, value := range e.allValues() {
+		if value == nil || value.Err == nil {
+			continue
+		}
+		message, shortened := cutString(value.Err.Message, keep)
+		if !shortened {
+			continue
+		}
+		value.Err.Message = message
+		changed = true
+	}
+	if changed {
+		e.markValueFieldTruncated(fieldValueErrMessage, fieldValuesErrMessage)
 	}
 	return changed
 }
@@ -225,6 +363,10 @@ func trimErrorMessage(e *Envelope, keep int) bool {
 		return false
 	}
 	msg, changed := cutString(e.Error.Message, keep)
+	if keep == 0 {
+		msg = bytePrefix(e.Error.Message, compactMessageBytes/2)
+		changed = msg != e.Error.Message
+	}
 	if changed {
 		e.Error.Message = msg
 		e.markTruncated(fieldErrorMsg)
@@ -244,17 +386,15 @@ func trimErrorSuggestion(e *Envelope, keep int) bool {
 	return changed
 }
 
-func trimStack(e *Envelope) bool {
-	if e.Error == nil || len(e.Error.Stack) <= maxStackFrames {
+func trimStack(e *Envelope, keep int) bool {
+	frames := maxStackFrames
+	if keep == 0 {
+		frames = 0
+	}
+	if e.Error == nil || len(e.Error.Stack) <= frames {
 		return false
 	}
-	e.Error.Stack = e.Error.Stack[:maxStackFrames]
+	e.Error.Stack = e.Error.Stack[:frames]
 	e.markTruncated(fieldStack)
 	return true
 }
-
-const (
-	// minTrimKeepBytes floors how much of an oversized field survives a trim.
-	minTrimKeepBytes = 256
-	maxStackFrames   = 20
-)

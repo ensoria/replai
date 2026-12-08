@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -106,8 +107,14 @@ var _ = Describe("Engine (end-to-end against the fixture project)", Label("e2e")
 		Expect(env.Value.Err.Message).To(Equal("widget exploded"))
 	})
 
-	It("separates snippet stdout and stderr from the envelope", func() {
-		env, _ := eval(nil, "widget.PrintBoth()")
+	It("captures current stdout and stderr without including replay output", func() {
+		st := &session.State{}
+		const snippet = "widget.PrintBoth()"
+		_, exit := eval(st, snippet)
+		Expect(exit).To(Equal(engine.ExitOK))
+
+		env, exit := eval(st, snippet)
+		Expect(exit).To(Equal(engine.ExitOK))
 		Expect(env.Stdout).To(Equal("to stdout\n"))
 		Expect(env.Stderr).To(Equal("to stderr\n"))
 	})
@@ -122,6 +129,21 @@ var _ = Describe("Engine (end-to-end against the fixture project)", Label("e2e")
 		env, exit := eval(nil, "widget.Void()")
 		Expect(exit).To(Equal(engine.ExitOK))
 		Expect(env.Stdout).To(Equal("void called\n"))
+	})
+
+	It("keeps a void-retried snippet replayable as a session statement", func() {
+		st := &session.State{}
+		out, exit := eval(st, "widget.Void()")
+		Expect(exit).To(Equal(engine.ExitOK))
+		Expect(out.Stdout).To(Equal("void called\n"))
+		Expect(st.Entries).To(HaveLen(1))
+		Expect(st.Entries[0].Kind).To(Equal("stmt"))
+
+		out, exit = eval(st, "1 + 2")
+		Expect(exit).To(Equal(engine.ExitOK))
+		Expect(out.Stdout).To(BeEmpty())
+		Expect(out.Value).NotTo(BeNil())
+		Expect(out.Value.Repr).To(Equal("3"))
 	})
 
 	It("captures the trailing expression of a statement block", func() {
@@ -187,14 +209,62 @@ var _ = Describe("Engine (end-to-end against the fixture project)", Label("e2e")
 		Expect(env.Value.Repr).To(Equal(`"mutated"`))
 	})
 
-	It("blocks restricted imports under --restrict", func() {
-		restricted := newEngine(e2eTimeout)
-		restricted.Opts.Restrict = true
-		out := restricted.Eval(nil, `import "os/exec"
-exec.Command("ls")`)
-		Expect(out.ExitCode).To(Equal(engine.ExitUsage))
-		env := &envelopeOut{}
-		Expect(json.Unmarshal(out.Output, env)).To(Succeed())
-		Expect(env.Error.Message).To(ContainSubstring("--restrict"))
+	Context("with --restrict", func() {
+		var restricted *engine.Engine
+
+		BeforeEach(func() {
+			restricted = newEngine(e2eTimeout)
+			restricted.Opts.Restrict = true
+		})
+
+		expectBlocked := func(st *session.State, input, path string) {
+			GinkgoHelper()
+			out := restricted.Eval(st, input)
+			Expect(out.ExitCode).To(Equal(engine.ExitUsage), string(out.Output))
+			var env envelopeOut
+			Expect(json.Unmarshal(out.Output, &env)).To(Succeed())
+			Expect(env.OK).To(BeFalse())
+			Expect(env.Error).NotTo(BeNil())
+			Expect(env.Error.Kind).To(Equal("internal"))
+			Expect(env.Error.Message).To(HavePrefix("import " + strconv.Quote(path) + " is blocked by --restrict"))
+		}
+
+		DescribeTable("blocks direct imports by path",
+			func(input, path string) {
+				expectBlocked(nil, input, path)
+			},
+			Entry("ordinary import", "import \"os\"\nos.DevNull", "os"),
+			Entry("named import", "import system \"os\"\nsystem.DevNull", "os"),
+			Entry("blank import", "import _ \"os\"", "os"),
+			Entry("dot import", "import . \"os\"\nDevNull", "os"),
+			Entry("auto-import", "os.DevNull", "os"),
+			Entry("subpackage", "import \"net/url\"\nurl.PathEscape(\"a b\")", "net/url"),
+			Entry("unused import retained as blank", "import \"os\"\n1 + 2", "os"),
+			Entry("first path even when a second dot import shares its qualifier",
+				"import (. \"net\"; . \"os\")\n[]any{IPv4len, DevNull}", "net"),
+			Entry("first path even when it becomes a blank import",
+				"import (\"os\"; \"net\")\nos.DevNull", "net"),
+		)
+
+		DescribeTable("checks imports inherited from earlier evaluations",
+			func(input, path string) {
+				st := &session.State{}
+				_, exit := eval(st, input)
+				Expect(exit).To(Equal(engine.ExitOK))
+				entries := len(st.Entries)
+
+				expectBlocked(st, "1 + 2", path)
+				Expect(st.Entries).To(HaveLen(entries))
+			},
+			Entry("blank import", "import _ \"net/url\"", "net/url"),
+			Entry("named import", "import system \"os\"\nsystem.DevNull", "os"),
+			Entry("dot import", "import . \"os\"\nDevNull", "os"),
+			Entry("auto-import", "os.DevNull", "os"),
+		)
+
+		It("allows a direct import whose dependencies include restricted packages", func() {
+			out := restricted.Eval(nil, `widget.New("demo")`)
+			Expect(out.ExitCode).To(Equal(engine.ExitOK), string(out.Output))
+		})
 	})
 })

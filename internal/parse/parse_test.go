@@ -101,7 +101,7 @@ var _ = Describe("Classify", func() {
 			Expect(sn.Kind).To(Equal(parse.KindStmts))
 			Expect(sn.Source).To(Equal("x := 1\ny := 2"))
 			Expect(sn.TailExpr).To(Equal("x + y"))
-			Expect(sn.TailLine).To(Equal(3))
+			Expect(sn.TailPosition).To(Equal(&parse.Position{Line: 3, Column: 1}))
 		})
 
 		It("does not split when the snippet is a single expression statement", func() {

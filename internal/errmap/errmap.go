@@ -2,11 +2,13 @@ package errmap
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/ensoria/replai/internal/codegen"
+	"github.com/ensoria/replai/internal/envelope"
 )
 
 // Origin of a mapped build error.
@@ -18,6 +20,7 @@ const (
 
 var (
 	buildErrRe = regexp.MustCompile(`(?m)^(.*\.go):(\d+)(?::(\d+))?: (.+)$`)
+	positionRe = regexp.MustCompile(`^(.*\.go):(\d+)(?::(\d+))?$`)
 
 	panicHeadRe = regexp.MustCompile(`(?m)^(panic: .*|fatal error: .*)$`)
 )
@@ -31,40 +34,69 @@ type BuildErr struct {
 	Msg    string
 }
 
-// MapBuildErrors parses `go build` stderr and maps each diagnostic in the
-// generated main file back to snippet/entry coordinates.
+// Position returns a user-source position when both coordinates are known.
+func (e *BuildErr) Position() *envelope.Position {
+	if e.Origin == OriginHarness || e.Line <= 0 || e.Column <= 0 {
+		return nil
+	}
+	return &envelope.Position{Line: e.Line, Column: e.Column}
+}
+
+// MapBuildErrors parses go build diagnostics, including those outside the
+// generated file, and maps positions attributable to the current evaluation.
 func MapBuildErrors(stderr, mainPath string, lineMap []*codegen.LineRange) []*BuildErr {
 	var out []*BuildErr
-	for _, m := range buildErrRe.FindAllStringSubmatch(stderr, -1) {
-		file, msg := m[1], m[4]
-		line, _ := strconv.Atoi(m[2])
-		col := 0
-		if m[3] != "" {
-			col, _ = strconv.Atoi(m[3])
+	for _, match := range buildErrRe.FindAllStringSubmatch(stderr, -1) {
+		diagnostic := newBuildError(match[2], match[3], match[4])
+		if isGeneratedFile(match[1], mainPath) {
+			mapPosition(diagnostic, lineMap)
 		}
-		if !strings.HasSuffix(mainPath, file) && file != mainPath {
-			out = append(out, &BuildErr{Origin: OriginHarness, Line: line, Column: col, Msg: msg})
-			continue
-		}
-		be := &BuildErr{Origin: OriginHarness, Line: line, Column: col, Msg: msg}
-		for _, lr := range lineMap {
-			if line >= lr.Start && line <= lr.End {
-				be.Line = lr.SrcStart + (line - lr.Start)
-				switch lr.Entry {
-				case codegen.EntryCurrent:
-					be.Origin = OriginSnippet
-				case codegen.EntryHarness:
-					be.Origin = OriginHarness
-				default:
-					be.Origin = OriginEntry
-					be.Entry = lr.Entry
-				}
-				break
-			}
-		}
-		out = append(out, be)
+		out = append(out, diagnostic)
 	}
 	return out
+}
+
+// MapDiagnostic maps a diagnostic whose filename and position are separate
+// from its message, as returned by Go package loading.
+func MapDiagnostic(position, message, mainPath string, lineMap []*codegen.LineRange) *BuildErr {
+	match := positionRe.FindStringSubmatch(position)
+	if match == nil || !isGeneratedFile(match[1], mainPath) {
+		return nil
+	}
+	diagnostic := newBuildError(match[2], match[3], message)
+	mapPosition(diagnostic, lineMap)
+	return diagnostic
+}
+
+func newBuildError(line, column, message string) *BuildErr {
+	row, _ := strconv.Atoi(line)
+	col, _ := strconv.Atoi(column)
+	return &BuildErr{Origin: OriginHarness, Line: row, Column: col, Msg: message}
+}
+
+func isGeneratedFile(file, mainPath string) bool {
+	file = filepath.Clean(file)
+	mainPath = filepath.Clean(mainPath)
+	return file == mainPath || (!filepath.IsAbs(file) && strings.HasSuffix(mainPath, string(filepath.Separator)+file))
+}
+
+func mapPosition(diagnostic *BuildErr, lineMap []*codegen.LineRange) {
+	for _, lr := range lineMap {
+		if diagnostic.Line < lr.Start || diagnostic.Line > lr.End || lr.Entry == codegen.EntryHarness {
+			continue
+		}
+		if diagnostic.Line == lr.Start && diagnostic.Column > 0 {
+			diagnostic.Column += lr.SrcColumnOffset
+		}
+		diagnostic.Line = lr.SrcStart + diagnostic.Line - lr.Start
+		if lr.Entry == codegen.EntryCurrent {
+			diagnostic.Origin = OriginSnippet
+		} else {
+			diagnostic.Origin = OriginEntry
+			diagnostic.Entry = lr.Entry
+		}
+		return
+	}
 }
 
 // Primary picks the diagnostic to surface: the first snippet error, else the
