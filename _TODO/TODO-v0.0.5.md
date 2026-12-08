@@ -162,13 +162,54 @@ README では実行環境、短い指示文、配置先、AI ガイドへのリ�
 
 対象は新規 `CHANGELOG.md` と GitHub Release notes の文案。実装とタグ公開前の受け入れ確認を終えてから、確定した変更を記載する。
 
-- [ ] リポジトリのルートに `CHANGELOG.md` を作成し、v0.0.4 から v0.0.5 までの変更を利用者向けにまとめる。Go の最低要件や CLI の使い方・出力に関わる変更が分かるようにする。
-- [ ] GitHub Release に貼り付けられる v0.0.5 の Markdown 文案を用意する。主な変更、必要な Go バージョン、バージョンを固定したインストール方法と動作確認手順を含め、最終報告またはこの計画書に記載する。
+- [x] リポジトリのルートに `CHANGELOG.md` を作成し、v0.0.4 から v0.0.5 までの変更を利用者向けにまとめる。Go の最低要件や CLI の使い方・出力に関わる変更が分かるようにする。
+- [x] GitHub Release に貼り付けられる v0.0.5 の Markdown 文案を用意する。主な変更、必要な Go バージョン、バージョンを固定したインストール方法と動作確認手順を含め、最終報告またはこの計画書に記載する。
+
+#### GitHub Release notes 文案
+
+リリースタイトルは `replai v0.0.5`。
+
+````markdown
+## Highlights
+
+- Use a code argument, stdin with `-`, or `--file` and `-f` with both `eval` and `session eval`.
+- Concurrent CLI evaluations use separate build directories. Session replay state and history are committed together. Waiting evaluations fail for a session ID after it has ended.
+- Diagnostics point to the original Go snippet, including `:type` and session replay failures. JSON size limits report truncation while preserving the evaluation outcome and exit code.
+- replai respects the active Go workspace and can resolve an adjacent module after its first explicit import. `--restrict` checks the direct import paths in generated code.
+- Linux arm64 is supported. The [AI usage guide](https://github.com/ensoria/replai/blob/v0.0.5/AI_USAGE.md) includes coding-agent setup and a reusable Skill.
+
+Each evaluation uses a fresh build directory. Repeating the same input can rebuild the generated runner. Go can still reuse cached dependencies.
+
+## Install and verify
+
+Use **Go 1.26.4 or newer** to install replai and evaluate snippets. The Go project you evaluate may require a newer toolchain.
+
+```sh
+go install github.com/ensoria/replai@v0.0.5
+replai version
+```
+
+Check that `replai version` reports `v0.0.5`. From the Go module you want to inspect, run the smoke test below. It should exit with code 0 and report `ok: true` and `value.json: 3`.
+
+```sh
+replai eval '1 + 2'
+```
+
+[Full changelog](https://github.com/ensoria/replai/compare/v0.0.4...v0.0.5)
+````
 
 ## 受け入れ確認
 
-- [ ] macOS と Linux で Go 1.26.4 を固定し、`go build ./...`、`go test -race -count=1 ./...`、`go vet ./...` を実行する。並行 CLI テストは別プロセスで繰り返し、値や型の混線、終了済みセッションの復活、状態と履歴の片方だけの確定が起きないことを確認する。
-- [ ] タグ公開前にインストール用と評価用の Go、`GOOS/GOARCH`、ローカルインストール後のバージョンを記録する。最小モジュールと兄弟モジュールに対する README と AI ガイドの CLI 例を自動実行し、`--help --json`、`:help`、期待する JSON フィールド・終了コードと照合する。相対リンクと旧文書への参照を確認する。
-- [ ] 利用可能なエージェントでは、一時 Go プロジェクトと新規セッションで、指示ファイルの読み込み、Skill の明示指定、シェル呼び出しと返却 JSON を確認して記録する。ツール名を含まないプロンプトでの自動選択は、クライアント名・バージョンとともに観測結果として記録する。GitHub Actions を使う Copilot cloud agent で試す場合は、検証用リポジトリのデフォルトブランチにセットアップ設定を置く。リリースの判定には CLI とガイド例の自動検証を使う。
-- [ ] 同じ環境・入力でキャッシュを温め、修正前後の一回評価を複数回計測する。中央値を記録し、生成ソースに埋め込まれる一時ディレクトリのパスが同一入力のビルドキャッシュに与える影響を確かめる。公開文書の性能の説明は実測に合わせる。
+- [x] macOS と Linux で Go 1.26.4 を固定し、`go build ./...`、`go test -race -count=1 ./...`、`go vet ./...` を実行する。並行 CLI テストは別プロセスで繰り返し、値や型の混線、終了済みセッションの復活、状態と履歴の片方だけの確定が起きないことを確認する。
+- [x] タグ公開前にインストール用と評価用の Go、`GOOS/GOARCH`、ローカルインストール後のバージョンを記録する。最小モジュールと兄弟モジュールに対する README と AI ガイドの CLI 例を自動実行し、`--help --json`、`:help`、期待する JSON フィールド・終了コードと照合する。相対リンクと旧文書への参照を確認する。
+- [x] 利用可能なエージェントでは、一時 Go プロジェクトと新規セッションで、指示ファイルの読み込み、Skill の明示指定、シェル呼び出しと返却 JSON を確認して記録する。ツール名を含まないプロンプトでの自動選択は、クライアント名・バージョンとともに観測結果として記録する。GitHub Actions を使う Copilot cloud agent で試す場合は、検証用リポジトリのデフォルトブランチにセットアップ設定を置く。リリースの判定には CLI とガイド例の自動検証を使う。
+- [x] 同じ環境・入力でキャッシュを温め、修正前後の一回評価を複数回計測する。中央値を記録し、生成ソースに埋め込まれる一時ディレクトリのパスが同一入力のビルドキャッシュに与える影響を確かめる。公開文書の性能の説明は実測に合わせる。
 - [ ] タグ公開後は Go 1.26.4 の一時 `GOBIN` に `go install github.com/ensoria/replai@v0.0.5` でインストールし、`replai version` が `v0.0.5` を返すことを確認する。対象の Go モジュール内で `replai eval '1 + 2'` も実行し、`ok: true`、値 `3`、終了コード 0 を確認する。
+
+### タグ公開前の確認結果
+
+- Go 1.26.4 と `GOTOOLCHAIN=local` を使い、macOS arm64 と Docker 上の Linux arm64・amd64 でビルド、全 race テスト、`go vet` が通過した。各環境で並行 CLI テストは別プロセスで計 3 回以上成功した。macOS ではログ追記失敗と状態確定前のプロセス中断のテストも別プロセスで 3 回確認した。
+- 一時 `GOBIN` への `go install .` 後、macOS arm64 の作業ツリーでは `replai version` とビルド情報が `v0.0.5-0.20261208053559-00e0ce8613b0` で一致した。Linux arm64・amd64 のソースコピーでは両方とも `(devel)` だった。評価ランナーが各環境で Go 1.26.4 でビルドされることを `runtime.Version()` で確認した。
+- 最小モジュールと兄弟モジュールで README・AI ガイドのコマンドを実行し、期待する JSON と終了コードを照合した。CLI ヘルプ、メタコマンド、出力上限、相対リンク、旧仕様書への公開文書とコードからの参照削除も確認した。エージェントごとの観測結果は [Phase 8 の確認結果](#phase-8-の確認結果) に記録済み。
+- macOS arm64、Go 1.26.4、同一の最小モジュールで `replai eval '1 + 2'` を測定した。各バージョンで 4 回のウォームアップ後、実行順を交互にして計測した 20 回ずつの中央値は、v0.0.4 が 129.1 ms、v0.0.5 候補が 510.9 ms。測定範囲はそれぞれ 104.2〜135.6 ms、498.3〜529.8 ms だった。
+- `GODEBUG=gocachehash=1` で同じ入力の連続 2 回を確認した。v0.0.4 では生成ソースに埋め込まれたパスと生成パッケージのビルドキーが一致した。候補版では一時パスと `main.go` のハッシュが変わり、生成パッケージのビルドキーも変わった。埋め込みパスをそろえると 2 回の `main.go` は一致し、標準ライブラリの `fmt` のビルドキーは両バージョンで再実行時も一致した。
