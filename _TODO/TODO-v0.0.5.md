@@ -98,9 +98,11 @@ README から replai の用途、インストール方法、Go の対応条件�
 
 対象は `cmd/version.go`、`cmd/version_test.go`、`.github/workflows/test.yml`。
 
-- [ ] `replai version` は `runtime/debug.ReadBuildInfo` の `Main.Version` をそのまま JSON で返す。リリースタグ、疑似バージョン、`+dirty` を含む値、`(devel)`、空文字列とビルド情報なしをテストする。後二者は `(devel)` とする。[runtime/debug.ReadBuildInfo](https://pkg.go.dev/runtime/debug#ReadBuildInfo)・[Go 1.24 のビルド情報](https://go.dev/doc/go1.24)
-- [ ] macOS と Linux の CI で Go 1.26.4 と `GOTOOLCHAIN=local` を指定する。`go version` を記録し、`go build ./...`、`go test -race -count=1 ./...`、`go vet ./...`、CLI の評価・インポート・セッション・メタコマンドを検証する。
-- [ ] タグ公開前は一時 `GOBIN` に `go install .` でインストールし、`go version -m` の module バージョンと `replai version` の JSON が一致することを確認する。評価時は Go 1.26.4 が `PATH` から選ばれることを別に確認する。タグ公開後のインストール確認はリリース確認手順に従う。
+- [x] `replai version` は `runtime/debug.ReadBuildInfo` の `Main.Version` をそのまま JSON で返す。リリースタグ、疑似バージョン、`+dirty` を含む値、`(devel)`、空文字列とビルド情報なしをテストする。後二者は `(devel)` とする。[runtime/debug.ReadBuildInfo](https://pkg.go.dev/runtime/debug#ReadBuildInfo)・[Go 1.24 のビルド情報](https://go.dev/doc/go1.24)
+- [x] macOS と Linux の CI で Go 1.26.4 と `GOTOOLCHAIN=local` を指定する。`go version` を記録し、`go build ./...`、`go test -race -count=1 ./...`、`go vet ./...`、CLI の評価・インポート・セッション・メタコマンドを検証する。
+- [x] タグ公開前は一時 `GOBIN` に `go install .` でインストールし、`go version -m` の module バージョンと `replai version` の JSON が一致することを確認する。評価時は Go 1.26.4 が `PATH` から選ばれることを別に確認する。タグ公開後のインストール確認はリリース確認手順に従う。
+
+**Linux arm64 の対応は要判断。** Go 1.26.4 では `syscall.Dup2` が定義されておらず、既存の評価ランタイムがビルドに失敗する。Linux arm64 を v0.0.5 の対応対象に含める場合は、標準入出力の切り替えを OS ごとに実装し、Linux arm64 を CI に追加する。
 
 ### 6. CLI の入力方法
 
@@ -148,6 +150,13 @@ README から replai の用途、インストール方法、Go の対応条件�
 | GitHub Copilot | `.github/copilot-instructions.md`。サポート状況は利用するクライアントと機能に合わせて確認する。[GitHub Copilot の指示ファイル対応表](https://docs.github.com/en/copilot/reference/custom-instructions-support) | `.github/skills/replai/SKILL.md`。対応する機能で利用し、必要な場面ではプロンプトで Skill を指定する。[GitHub Copilot の Skills](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills) |
 
 README では実行環境、短い指示文、配置先、AI ガイドへのリンクをまとめる。AI ガイドでは、指示が読み込まれたか、Skill が見つかったか、シェルから CLI を実行できたかを順番に確認できるようにする。replai はエージェントが既存のシェル実行機能で呼び出す CLI として案内し、シェルの実行権限は各クライアントの設定に従う。
+
+### 9. リリース文書を作成
+
+対象は新規 `CHANGELOG.md` と GitHub Release notes の文案。実装とタグ公開前の受け入れ確認を終えてから、確定した変更を記載する。
+
+- [ ] リポジトリのルートに `CHANGELOG.md` を作成し、v0.0.4 から v0.0.5 までの変更を利用者向けにまとめる。Go の最低要件や CLI の使い方・出力に関わる変更が分かるようにする。
+- [ ] GitHub Release に貼り付けられる v0.0.5 の Markdown 文案を用意する。主な変更、必要な Go バージョン、バージョンを固定したインストール方法と動作確認手順を含め、最終報告またはこの計画書に記載する。
 
 ## 受け入れ確認
 
