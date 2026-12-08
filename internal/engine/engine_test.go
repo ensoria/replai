@@ -106,8 +106,14 @@ var _ = Describe("Engine (end-to-end against the fixture project)", Label("e2e")
 		Expect(env.Value.Err.Message).To(Equal("widget exploded"))
 	})
 
-	It("separates snippet stdout and stderr from the envelope", func() {
-		env, _ := eval(nil, "widget.PrintBoth()")
+	It("captures current stdout and stderr without including replay output", func() {
+		st := &session.State{}
+		const snippet = "widget.PrintBoth()"
+		_, exit := eval(st, snippet)
+		Expect(exit).To(Equal(engine.ExitOK))
+
+		env, exit := eval(st, snippet)
+		Expect(exit).To(Equal(engine.ExitOK))
 		Expect(env.Stdout).To(Equal("to stdout\n"))
 		Expect(env.Stderr).To(Equal("to stderr\n"))
 	})

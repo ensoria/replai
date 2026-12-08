@@ -96,13 +96,13 @@ README から replai の用途、インストール方法、Go の対応条件�
 
 ### 5. CLI バージョンと Go の対応条件
 
-対象は `cmd/version.go`、`cmd/version_test.go`、`.github/workflows/test.yml`。
+対象は `cmd/version.go`、`cmd/version_test.go`、`.github/workflows/test.yml`、`internal/evalrt` の標準入出力処理と対応するテスト。
 
 - [x] `replai version` は `runtime/debug.ReadBuildInfo` の `Main.Version` をそのまま JSON で返す。リリースタグ、疑似バージョン、`+dirty` を含む値、`(devel)`、空文字列とビルド情報なしをテストする。後二者は `(devel)` とする。[runtime/debug.ReadBuildInfo](https://pkg.go.dev/runtime/debug#ReadBuildInfo)・[Go 1.24 のビルド情報](https://go.dev/doc/go1.24)
 - [x] macOS と Linux の CI で Go 1.26.4 と `GOTOOLCHAIN=local` を指定する。`go version` を記録し、`go build ./...`、`go test -race -count=1 ./...`、`go vet ./...`、CLI の評価・インポート・セッション・メタコマンドを検証する。
 - [x] タグ公開前は一時 `GOBIN` に `go install .` でインストールし、`go version -m` の module バージョンと `replai version` の JSON が一致することを確認する。評価時は Go 1.26.4 が `PATH` から選ばれることを別に確認する。タグ公開後のインストール確認はリリース確認手順に従う。
 
-**Linux arm64 の対応は要判断。** Go 1.26.4 では `syscall.Dup2` が定義されておらず、既存の評価ランタイムがビルドに失敗する。Linux arm64 を v0.0.5 の対応対象に含める場合は、標準入出力の切り替えを OS ごとに実装し、Linux arm64 を CI に追加する。
+- [x] Linux arm64 を v0.0.5 の対応対象に含める。標準入出力の切り替えを Linux とその他の OS で分け、生成ランナーには対象 OS の実装を渡す。CI に `ubuntu-24.04-arm` を追加する。標準出力・標準エラーに再実行時の出力が混ざらないことと、panic の診断を検証する。
 
 ### 6. CLI の入力方法
 

@@ -7,7 +7,6 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -67,8 +66,8 @@ func replaiRun(body func(*replaiCtx), lineMap []replaiLineRange, genFile string)
 	}
 	// Route stderr to the diagnostic pipe and silence stdout: output from
 	// re-executed session entries must not pollute the snippet's streams.
-	_ = syscall.Dup2(replaiFDDiag, 2)
-	_ = syscall.Dup2(int(devnull.Fd()), 1)
+	replaiRedirectFD(replaiFDDiag, 2)
+	replaiRedirectFD(int(devnull.Fd()), 1)
 
 	rc := &replaiCtx{
 		envOut:  os.NewFile(replaiFDEnvelope, "replai-envelope"),
@@ -97,8 +96,8 @@ func replaiRun(body func(*replaiCtx), lineMap []replaiLineRange, genFile string)
 // replaiBegin switches the process streams to the snippet-output pipes and
 // starts the duration clock. Called immediately before the current snippet.
 func (rc *replaiCtx) replaiBegin() {
-	_ = syscall.Dup2(replaiFDStdout, 1)
-	_ = syscall.Dup2(replaiFDStderr, 2)
+	replaiRedirectFD(replaiFDStdout, 1)
+	replaiRedirectFD(replaiFDStderr, 2)
 	rc.running = true
 	rc.started = time.Now()
 }
@@ -110,8 +109,8 @@ func (rc *replaiCtx) replaiEnd() {
 	}
 	rc.result.DurationMS = time.Since(rc.started).Milliseconds()
 	rc.running = false
-	_ = syscall.Dup2(int(rc.devnull.Fd()), 1)
-	_ = syscall.Dup2(replaiFDDiag, 2)
+	replaiRedirectFD(int(rc.devnull.Fd()), 1)
+	replaiRedirectFD(replaiFDDiag, 2)
 }
 
 func replaiLoadLimits() {
